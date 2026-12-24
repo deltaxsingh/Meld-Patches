@@ -16,15 +16,18 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Coordinates the live channel-switching lifecycle in Meld and Metrolist:
  * <ol>
  *   <li>Detects channel switches when {@code AuthManager.syncToInnerTube} commits a new session.</li>
  *   <li>Stops active audio playback and clears/swaps the playback queue immediately.</li>
- *   <li>Commits the active channel boundary, flushes settings, closes the old Room database, and
- *       resets database-backed Koin singletons so the next lookup opens the new channel's DB.</li>
- *   <li>Refreshes cached {@code Settings.Preference} delegates and reloads {@code SongLikeState}.</li>
+ *   <li>Commits the active channel boundary, flushes settings, and swaps database-backed Koin
+ *       singletons to the target channel's database without closing in-use Room instances out from
+ *       under in-flight background coroutines.</li>
+ *   <li>Rebinds long-lived state holders ({@code SongMetadataState}, {@code SongLikeState}) and
+ *       refreshes cached {@code Settings.Preference} delegates.</li>
  *   <li>Clears the Activity's {@code ViewModelStore} and calls {@code Activity.recreate()} so Home,
  *       Library, Playlists, Search history, and Listening history reload live without killing the
  *       app process.</li>
@@ -33,6 +36,16 @@ import java.util.Set;
 @SuppressWarnings("unused")
 public final class ChannelSwitchCoordinator {
     private static final String TAG = "MeldChannelSwitch";
+
+    /**
+     * Retains open Room {@code MusicDatabase} instances keyed by database filename (e.g.
+     * {@code song.db}, {@code song_<hash>.db}). Keeping previous channel databases open prevents
+     * {@code IllegalStateException: Database is closed} in in-flight or cancelling Room coroutines
+     * (such as {@code SongMetadataState}, {@code PendingPlaylistAdds}, or ViewModels) during live
+     * switches, and ensures only one Room instance is ever created per database file when
+     * switching back and forth between channels.
+     */
+    private static final ConcurrentHashMap<String, Object> OPEN_DATABASES = new ConcurrentHashMap<>();
 
     private static final Set<String> KOIN_CLASSES_TO_RESET = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "com.metrolist.shared.db.MusicDatabase",
@@ -60,6 +73,25 @@ public final class ChannelSwitchCoordinator {
             ChannelIsolationManager.onSessionSynced(dataSyncId, authUser);
         } catch (Throwable t) {
             Log.e(TAG, "Error handling session sync", t);
+        }
+    }
+
+    /**
+     * Hooked into {@code AudioCacheManager.<init>(Context, MusicDatabase)} whenever Koin creates
+     * a channel's cache manager and database. Registers the open {@code MusicDatabase} instance,
+     * rebinds {@code SongMetadataState} to it, and triggers global download metadata sync.
+     */
+    public static void onDatabaseReady(Context context, Object database) {
+        if (context != null) {
+            ChannelIsolationManager.init(context);
+        }
+        String activeDbName = ChannelIsolationManager.getActiveDatabaseName();
+        if (database != null && activeDbName != null) {
+            OPEN_DATABASES.put(activeDbName, database);
+            rebindSongMetadataState(database);
+        }
+        if (context != null) {
+            DownloadMetadataSync.onAudioCacheManagerCreated(context);
         }
     }
 
@@ -92,25 +124,29 @@ public final class ChannelSwitchCoordinator {
             Object settingsShared = getSettingsSharedInstance();
             flushSettings(settingsShared);
 
-            // 3. Commit the new channel boundary so subsequent DB & preference reads target it.
+            // 3. Record previous DB name, commit the new channel boundary, and resolve target DB name.
+            String previousDbName = ChannelIsolationManager.getActiveDatabaseName();
             ChannelIsolationManager.commitPendingChannel();
+            String targetDbName = ChannelIsolationManager.getActiveDatabaseName();
 
-            // 4. Close the old MusicDatabase and invalidate DB-dependent Koin singletons.
-            resetDatabaseKoinSingletons();
+            // 4. Swap Koin's database-backed singletons without closing the previous MusicDatabase
+            //    so in-flight/cancelling Room coroutines never throw "Database is closed".
+            Object reusedTargetDb = swapDatabaseKoinSingletons(previousDbName, targetDbName);
 
-            // 5. Refresh cached Settings.Preference delegates to read the new channel's keys.
+            // 5. Rebind SongMetadataState (if we already have an open DB for targetDbName, switch
+            //    to it now; otherwise onDatabaseReady() will rebind as soon as Koin builds it).
+            rebindSongMetadataState(reusedTargetDb);
+
+            // 6. Refresh cached Settings.Preference delegates to read the new channel's keys.
             refreshSettingsDelegates(settingsShared);
 
-            // 6. Reload SongLikeState from the new channel's scoped preferences.
+            // 7. Reload SongLikeState from the new channel's scoped preferences.
             reloadSongLikeState();
 
-            // 7. Schedule download metadata sync into the newly active channel's database.
-            DownloadMetadataSync.scheduleSyncToActive(
-                    effectiveCtx,
-                    ChannelIsolationManager.getActiveDatabaseName()
-            );
+            // 8. Schedule download metadata sync into the newly active channel's database.
+            DownloadMetadataSync.scheduleSyncToActive(effectiveCtx, targetDbName);
 
-            // 8. For the in-app channel switcher, schedule a live ViewModelStore clear +
+            // 9. For the in-app channel switcher, schedule a live ViewModelStore clear +
             //    Activity.recreate() right after onNavigateBack() pops the LoginScreen.
             if (isSwitchingChannel) {
                 scheduleLiveActivityReload(effectiveCtx);
@@ -146,13 +182,19 @@ public final class ChannelSwitchCoordinator {
         }
     }
 
-    private static void resetDatabaseKoinSingletons() {
+    /**
+     * Retains the previous channel's {@code MusicDatabase} in {@link #OPEN_DATABASES} (never
+     * closing it out from under running coroutines), restores any previously opened instance for
+     * {@code targetDbName} into Koin's {@code MusicDatabase} factory (or clears it to {@code null}
+     * so Koin builds a fresh instance on next access), and resets all dependent Koin singletons.
+     */
+    private static Object swapDatabaseKoinSingletons(String previousDbName, String targetDbName) {
+        Object reusedTargetDb = (targetDbName != null) ? OPEN_DATABASES.get(targetDbName) : null;
         try {
             Map<?, ?> instances = getKoinInstancesMap();
             if (instances == null) {
-                return;
+                return reusedTargetDb;
             }
-            Object oldDatabase = null;
             for (Object factory : instances.values()) {
                 if (factory == null) {
                     continue;
@@ -162,23 +204,61 @@ public final class ChannelSwitchCoordinator {
                     continue;
                 }
                 String className = value.getClass().getName();
-                if (shouldResetSingleton(value, className)) {
-                    if (isMusicDatabase(value)) {
-                        oldDatabase = value;
+                if (isMusicDatabase(value)) {
+                    if (previousDbName != null) {
+                        OPEN_DATABASES.put(previousDbName, value);
                     }
-                    clearSingleFactoryValue(factory);
+                    // Reuse existing open DB for target channel if already created; otherwise null
+                    // so Koin lazily builds it via getDatabaseBuilder() for targetDbName.
+                    setSingleFactoryValue(factory, reusedTargetDb);
+                } else if (shouldResetSingleton(value, className)) {
+                    setSingleFactoryValue(factory, null);
                 }
             }
-            if (oldDatabase != null) {
+            Log.i(TAG, "Swapped Koin DB singletons: " + previousDbName + " -> " + targetDbName
+                    + " (reused=" + (reusedTargetDb != null) + ")");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed swapping Koin database singletons", t);
+        }
+        return reusedTargetDb;
+    }
+
+    /**
+     * Updates {@code SongMetadataState.boundDatabase} and cancels any previous metadata collector
+     * job gracefully. Because the previous {@code MusicDatabase} remains open in
+     * {@link #OPEN_DATABASES}, cancelling or finishing in-flight queries never throws.
+     */
+    private static void rebindSongMetadataState(Object newDatabase) {
+        try {
+            Class<?> stateClass = Class.forName("com.metrolist.shared.state.SongMetadataState");
+            // Check if already bound to this exact instance.
+            if (newDatabase != null) {
                 try {
-                    invokeNoArgMethod(oldDatabase, "close");
-                    Log.i(TAG, "Closed previous MusicDatabase instance");
-                } catch (Throwable t) {
-                    Log.w(TAG, "Failed closing previous MusicDatabase", t);
+                    Field dbField = stateClass.getDeclaredField("database");
+                    dbField.setAccessible(true);
+                    if (dbField.get(null) == newDatabase) {
+                        return;
+                    }
+                    dbField.set(null, newDatabase);
+                } catch (Throwable ignored) {
                 }
+            }
+
+            // Update boundDatabase StateFlow so playbackChanges/transformLatest flows immediately
+            // switch to the new channel's database (or idle cleanly if null until Koin creates it).
+            try {
+                Field boundField = stateClass.getDeclaredField("boundDatabase");
+                boundField.setAccessible(true);
+                Object boundFlow = boundField.get(null);
+                if (boundFlow != null) {
+                    Method setValue = boundFlow.getClass().getMethod("setValue", Object.class);
+                    setValue.invoke(boundFlow, newDatabase);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Could not update SongMetadataState.boundDatabase", t);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Failed resetting Koin database singletons", t);
+            Log.w(TAG, "Could not rebind SongMetadataState", t);
         }
     }
 
@@ -273,13 +353,13 @@ public final class ChannelSwitchCoordinator {
         }
     }
 
-    private static void clearSingleFactoryValue(Object factory) {
+    private static void setSingleFactoryValue(Object factory, Object newValue) {
         try {
             Field valueField = factory.getClass().getDeclaredField("value");
             valueField.setAccessible(true);
-            valueField.set(factory, null);
+            valueField.set(factory, newValue);
         } catch (Throwable t) {
-            Log.w(TAG, "Failed clearing Koin SingleInstanceFactory value", t);
+            Log.w(TAG, "Failed updating Koin SingleInstanceFactory value", t);
         }
     }
 

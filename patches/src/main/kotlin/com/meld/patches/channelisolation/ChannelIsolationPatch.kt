@@ -108,11 +108,12 @@ val channelIsolationPatch = patch(
         hookFileSettingsKey(FileSettingsGetLongFingerprint.method)
         hookFileSettingsKey(FileSettingsPutLongFingerprint.method)
 
-        // 6. Keep downloaded song and audio cache metadata synchronized across all channel databases.
+        // 6. Track open MusicDatabase instances, rebind SongMetadataState, and keep downloaded
+        //    song / audio cache metadata synchronized across all channel databases.
         AudioCacheManagerInitFingerprint.method.addInstructions(
             0,
             """
-                invoke-static {p1}, $DOWNLOAD_SYNC_CLASS->onAudioCacheManagerCreated(Landroid/content/Context;)V
+                invoke-static {p1, p2}, $SWITCH_COORDINATOR_CLASS->onDatabaseReady(Landroid/content/Context;Ljava/lang/Object;)V
             """,
         )
 

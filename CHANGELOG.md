@@ -1,3 +1,9 @@
+## [1.0.0-dev.3](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.2...v1.0.0-dev.3) (2026-12-24)
+
+### ✨ New Features
+
+* isolate paired Spotify account and Meld database per YouTube channel ([2f32f04](https://github.com/deltaxsingh/Meld-Patches/commit/2f32f04e2e97b5305f64dc9911404708aeda7513))
+
 ## [1.0.0-dev.2](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.1...v1.0.0-dev.2) (2026-12-24)
 
 ### 🐛 Bug Fixes

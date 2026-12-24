@@ -26,6 +26,7 @@ public final class ChannelIsolationManager {
     private static final String KEY_ACTIVE_CHANNEL = "active_channel_id";
     private static final String KEY_KNOWN_DATABASES = "known_databases";
     private static final String DEFAULT_DB_NAME = "song.db";
+    private static final String DEFAULT_MELD_DB_NAME = "meld.db";
 
     private static final Object LOCK = new Object();
 
@@ -211,21 +212,30 @@ public final class ChannelIsolationManager {
     /**
      * Resolves the Room database filename for the currently active channel.
      *
-     * <p>Hooked into {@code MusicDatabase_androidKt.getDatabaseBuilder} and
-     * {@code checkAndroidDatabaseVersion}.</p>
+     * <p>Handles both {@code song.db} (YouTube/Metrolist library) and {@code meld.db}
+     * (Meld Spotify integration database), keeping the primary channel bound to the original
+     * filenames so existing user data is preserved.</p>
      */
     public static String resolveDatabaseName(Context context, String defaultName) {
         if (context != null) {
             init(context);
         }
-        if (defaultName == null || !DEFAULT_DB_NAME.equals(defaultName)) {
-            return defaultName;
+        if (defaultName == null) {
+            return null;
         }
-        synchronized (LOCK) {
-            String resolved = computeDatabaseNameLocked(defaultName);
-            recordDatabaseNameLocked(resolved);
-            return resolved;
+        if (DEFAULT_DB_NAME.equals(defaultName)) {
+            synchronized (LOCK) {
+                String resolved = computeDatabaseNameLocked(defaultName);
+                recordDatabaseNameLocked(resolved);
+                return resolved;
+            }
         }
+        if (DEFAULT_MELD_DB_NAME.equals(defaultName)) {
+            synchronized (LOCK) {
+                return computeMeldDatabaseNameLocked(defaultName);
+            }
+        }
+        return defaultName;
     }
 
     /**
@@ -240,6 +250,12 @@ public final class ChannelIsolationManager {
     public static String getActiveDatabaseName() {
         synchronized (LOCK) {
             return computeDatabaseNameLocked(DEFAULT_DB_NAME);
+        }
+    }
+
+    public static String getActiveMeldDatabaseName() {
+        synchronized (LOCK) {
+            return computeMeldDatabaseNameLocked(DEFAULT_MELD_DB_NAME);
         }
     }
 
@@ -267,6 +283,13 @@ public final class ChannelIsolationManager {
             return defaultName;
         }
         return "song_" + hashChannelKey(activeChannelId) + ".db";
+    }
+
+    private static String computeMeldDatabaseNameLocked(String defaultName) {
+        if (isPrimaryChannel()) {
+            return defaultName;
+        }
+        return "meld_" + hashChannelKey(activeChannelId) + ".db";
     }
 
     private static void persistChannelsLocked() {

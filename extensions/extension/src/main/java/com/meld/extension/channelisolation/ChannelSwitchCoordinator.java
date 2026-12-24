@@ -7,15 +7,19 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.webkit.CookieManager;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -23,27 +27,34 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ol>
  *   <li>Detects channel switches when {@code AuthManager.syncToInnerTube} commits a new session.</li>
  *   <li>Stops active audio playback and clears/swaps the playback queue immediately.</li>
- *   <li>Commits the active channel boundary, flushes settings, and swaps database-backed Koin
- *       singletons to the target channel's database without closing in-use Room instances out from
- *       under in-flight background coroutines.</li>
- *   <li>Rebinds long-lived state holders ({@code SongMetadataState}, {@code SongLikeState}) and
- *       refreshes cached {@code Settings.Preference} delegates.</li>
+ *   <li>Cancels outgoing Spotify background scopes, detaches the import client, and clears
+ *       Spotify-only WebView cookies so another channel can pair a different Spotify account.</li>
+ *   <li>Commits the active channel boundary, flushes settings, and swaps both YouTube
+ *       ({@code MusicDatabase}) and Meld Spotify ({@code MeldDatabase}) Koin singletons without
+ *       closing in-use Room instances out from under in-flight background coroutines.</li>
+ *   <li>Refreshes cached {@code Settings.Preference} delegates, reloads {@code SongLikeState},
+ *       resets {@code HeldLikes} / {@code SpotifyLikedOrder}, and restarts Spotify background
+ *       sync for the paired Spotify account.</li>
  *   <li>Clears the Activity's {@code ViewModelStore} and calls {@code Activity.recreate()} so Home,
- *       Library, Playlists, Search history, and Listening history reload live without killing the
- *       app process.</li>
+ *       Library, Playlists, Search history, Listening history, and Spotify integration reload live
+ *       without killing the app process.</li>
  * </ol>
  */
 @SuppressWarnings("unused")
 public final class ChannelSwitchCoordinator {
     private static final String TAG = "MeldChannelSwitch";
 
+    private static final String[] SPOTIFY_WEB_PAGES = new String[]{
+            "https://accounts.spotify.com/",
+            "https://open.spotify.com/",
+            "https://www.spotify.com/"
+    };
+
     /**
-     * Retains open Room {@code MusicDatabase} instances keyed by database filename (e.g.
-     * {@code song.db}, {@code song_<hash>.db}). Keeping previous channel databases open prevents
+     * Retains open Room database instances ({@code song*.db} and {@code meld*.db}) keyed by
+     * database filename. Keeping previous channel databases open prevents
      * {@code IllegalStateException: Database is closed} in in-flight or cancelling Room coroutines
-     * (such as {@code SongMetadataState}, {@code PendingPlaylistAdds}, or ViewModels) during live
-     * switches, and ensures only one Room instance is ever created per database file when
-     * switching back and forth between channels.
+     * during live switches, and guarantees only one Room instance is ever created per file.
      */
     private static final ConcurrentHashMap<String, Object> OPEN_DATABASES = new ConcurrentHashMap<>();
 
@@ -59,7 +70,8 @@ public final class ChannelSwitchCoordinator {
             "com.metrolist.android.widget.PlaylistWidgetManager",
             "com.metrolist.android.widget.MetrolistWidgetManager",
             "com.metrolist.shared.viewmodels.PlayerViewModel",
-            "com.metrolist.shared.youtube.playback.LocalAudioSource"
+            "com.metrolist.shared.youtube.playback.LocalAudioSource",
+            "com.meld.migration.LegacySpotifySongs"
     )));
 
     private ChannelSwitchCoordinator() {
@@ -120,34 +132,55 @@ public final class ChannelSwitchCoordinator {
             // 1. Immediately stop active playback and clear/swap the playback queue.
             stopPlaybackAndService(effectiveCtx);
 
-            // 2. Flush current settings so the old channel's state is persisted cleanly.
+            // 2. Detach static Spotify vote listener & process-wide Spotify import client
+            //    (without erasing the old channel's stored spotifySession).
+            detachSpotifyGlobalState();
+
+            // 3. Flush current settings so the old channel's YouTube & Spotify state is persisted.
             Object settingsShared = getSettingsSharedInstance();
             flushSettings(settingsShared);
 
-            // 3. Record previous DB name, commit the new channel boundary, and resolve target DB name.
-            String previousDbName = ChannelIsolationManager.getActiveDatabaseName();
+            // 4. Record previous DB names, commit the new channel boundary, and resolve targets.
+            String previousSongDb = ChannelIsolationManager.getActiveDatabaseName();
+            String previousMeldDb = ChannelIsolationManager.getActiveMeldDatabaseName();
             ChannelIsolationManager.commitPendingChannel();
-            String targetDbName = ChannelIsolationManager.getActiveDatabaseName();
+            String targetSongDb = ChannelIsolationManager.getActiveDatabaseName();
+            String targetMeldDb = ChannelIsolationManager.getActiveMeldDatabaseName();
 
-            // 4. Swap Koin's database-backed singletons without closing the previous MusicDatabase
-            //    so in-flight/cancelling Room coroutines never throw "Database is closed".
-            Object reusedTargetDb = swapDatabaseKoinSingletons(previousDbName, targetDbName);
+            // 5. Swap Koin's YouTube + Spotify singletons without closing previous Room databases
+            //    so in-flight/cancelling coroutines never throw "Database is closed".
+            Object reusedSongDb = swapKoinSingletons(
+                    previousSongDb,
+                    targetSongDb,
+                    previousMeldDb,
+                    targetMeldDb
+            );
 
-            // 5. Rebind SongMetadataState (if we already have an open DB for targetDbName, switch
-            //    to it now; otherwise onDatabaseReady() will rebind as soon as Koin builds it).
-            rebindSongMetadataState(reusedTargetDb);
+            // 6. Rebind SongMetadataState to the target MusicDatabase (or clear until rebuilt).
+            rebindSongMetadataState(reusedSongDb);
 
-            // 6. Refresh cached Settings.Preference delegates to read the new channel's keys.
+            // 7. Refresh cached Settings.Preference delegates (including all Spotify keys) so
+            //    subsequent reads immediately reflect the newly active channel.
             refreshSettingsDelegates(settingsShared);
 
-            // 7. Reload SongLikeState from the new channel's scoped preferences.
+            // 8. Reset static HeldLikes / SpotifyLikedOrder caches and reload SongLikeState.
+            resetSpotifyStaticCaches();
             reloadSongLikeState();
 
-            // 8. Schedule download metadata sync into the newly active channel's database.
-            DownloadMetadataSync.scheduleSyncToActive(effectiveCtx, targetDbName);
+            // 9. Clear Spotify-only WebView cookies so connecting a Spotify account on another
+            //    channel always prompts for that channel's Spotify login rather than auto-reusing
+            //    the previous channel's WebView cookie (YouTube/Google cookies are untouched).
+            clearSpotifyWebCookies();
 
-            // 9. For the in-app channel switcher, schedule a live ViewModelStore clear +
-            //    Activity.recreate() right after onNavigateBack() pops the LoginScreen.
+            // 10. Restart Meld's eager Spotify background syncers (like sync & kept downloads)
+            //     against the new channel's paired Spotify session and MeldDatabase.
+            restartMeldSpotifyBackgroundServices();
+
+            // 11. Schedule download metadata sync into the newly active channel's database.
+            DownloadMetadataSync.scheduleSyncToActive(effectiveCtx, targetSongDb);
+
+            // 12. For the in-app channel switcher, schedule a live ViewModelStore clear +
+            //     Activity.recreate() right after onNavigateBack() pops the LoginScreen.
             if (isSwitchingChannel) {
                 scheduleLiveActivityReload(effectiveCtx);
             }
@@ -183,55 +216,332 @@ public final class ChannelSwitchCoordinator {
     }
 
     /**
-     * Retains the previous channel's {@code MusicDatabase} in {@link #OPEN_DATABASES} (never
-     * closing it out from under running coroutines), restores any previously opened instance for
-     * {@code targetDbName} into Koin's {@code MusicDatabase} factory (or clears it to {@code null}
-     * so Koin builds a fresh instance on next access), and resets all dependent Koin singletons.
+     * Retains the previous channel's {@code MusicDatabase} and {@code MeldDatabase} in
+     * {@link #OPEN_DATABASES} (never closing them out from under running coroutines), restores
+     * any previously opened instances for the target channel, cancels outgoing Spotify singleton
+     * scopes, and resets all YouTube/Spotify dependent Koin singletons.
      */
-    private static Object swapDatabaseKoinSingletons(String previousDbName, String targetDbName) {
-        Object reusedTargetDb = (targetDbName != null) ? OPEN_DATABASES.get(targetDbName) : null;
+    private static Object swapKoinSingletons(
+            String previousSongDb,
+            String targetSongDb,
+            String previousMeldDb,
+            String targetMeldDb
+    ) {
+        Object reusedSongDb = (targetSongDb != null) ? OPEN_DATABASES.get(targetSongDb) : null;
+        Object reusedMeldDb = (targetMeldDb != null) ? OPEN_DATABASES.get(targetMeldDb) : null;
         try {
             Map<?, ?> instances = getKoinInstancesMap();
             if (instances == null) {
-                return reusedTargetDb;
+                return reusedSongDb;
             }
-            for (Object factory : instances.values()) {
+            for (Map.Entry<?, ?> entry : instances.entrySet()) {
+                Object keyObj = entry.getKey();
+                Object factory = entry.getValue();
                 if (factory == null) {
                     continue;
                 }
+                String keyStr = (keyObj != null) ? keyObj.toString() : "";
+
+                // Reset Meld's eager starter Jobs (meldLikeSyncStart, meldKeptDownloadsStart, etc.).
+                if (isMeldEagerStarterKey(keyStr)) {
+                    Object job = readSingleFactoryValue(factory);
+                    if (job != null) {
+                        cancelJob(job);
+                        setSingleFactoryValue(factory, null);
+                    }
+                    continue;
+                }
+
                 Object value = readSingleFactoryValue(factory);
                 if (value == null) {
                     continue;
                 }
                 String className = value.getClass().getName();
+
                 if (isMusicDatabase(value)) {
-                    if (previousDbName != null) {
-                        OPEN_DATABASES.put(previousDbName, value);
+                    if (previousSongDb != null) {
+                        OPEN_DATABASES.put(previousSongDb, value);
                     }
-                    // Reuse existing open DB for target channel if already created; otherwise null
-                    // so Koin lazily builds it via getDatabaseBuilder() for targetDbName.
-                    setSingleFactoryValue(factory, reusedTargetDb);
+                    setSingleFactoryValue(factory, reusedSongDb);
+                } else if (isMeldDatabase(value)) {
+                    if (previousMeldDb != null) {
+                        OPEN_DATABASES.put(previousMeldDb, value);
+                    }
+                    setSingleFactoryValue(factory, reusedMeldDb);
                 } else if (shouldResetSingleton(value, className)) {
+                    // Cancel outgoing Spotify coroutine scopes so old-account pollers/syncers stop.
+                    if (className.startsWith("com.meld.spotify.") || className.startsWith("com.meld.migration.")) {
+                        cancelSingletonScopeIfPresent(value);
+                    }
                     setSingleFactoryValue(factory, null);
                 }
             }
-            Log.i(TAG, "Swapped Koin DB singletons: " + previousDbName + " -> " + targetDbName
-                    + " (reused=" + (reusedTargetDb != null) + ")");
+            Log.i(TAG, "Swapped Koin singletons: song=" + previousSongDb + "->" + targetSongDb
+                    + " (reused=" + (reusedSongDb != null) + "), meld=" + previousMeldDb + "->" + targetMeldDb
+                    + " (reused=" + (reusedMeldDb != null) + ")");
         } catch (Throwable t) {
-            Log.w(TAG, "Failed swapping Koin database singletons", t);
+            Log.w(TAG, "Failed swapping Koin singletons", t);
         }
-        return reusedTargetDb;
+        return reusedSongDb;
+    }
+
+    private static boolean isMeldEagerStarterKey(String key) {
+        return key.contains("meldLikeSyncStart")
+                || key.contains("meldKeptDownloadsStart")
+                || key.contains("meldManualMatchesStart")
+                || key.contains("meldLegacySessionStart")
+                || key.contains("meldQueueResumeStart");
     }
 
     /**
-     * Updates {@code SongMetadataState.boundDatabase} and cancels any previous metadata collector
-     * job gracefully. Because the previous {@code MusicDatabase} remains open in
-     * {@link #OPEN_DATABASES}, cancelling or finishing in-flight queries never throws.
+     * Re-queues {@code meldLikeSyncStart} and {@code meldKeptDownloadsStart} into Koin's
+     * {@code eagerInstances} and calls {@code Koin.createEagerInstances()} so background Spotify
+     * like sync and kept-downloads sync start immediately for the newly active channel's Spotify
+     * account.
+     */
+    @SuppressWarnings("unchecked")
+    private static void restartMeldSpotifyBackgroundServices() {
+        try {
+            Object koin = getKoinInstance();
+            if (koin == null) {
+                return;
+            }
+            Field registryField = koin.getClass().getDeclaredField("instanceRegistry");
+            registryField.setAccessible(true);
+            Object registry = registryField.get(koin);
+            if (registry == null) {
+                return;
+            }
+            Field instancesField = registry.getClass().getDeclaredField("_instances");
+            instancesField.setAccessible(true);
+            Object instancesObj = instancesField.get(registry);
+            Field eagerField = registry.getClass().getDeclaredField("eagerInstances");
+            eagerField.setAccessible(true);
+            Object eagerObj = eagerField.get(registry);
+            if (!(instancesObj instanceof Map) || !(eagerObj instanceof Map)) {
+                return;
+            }
+
+            Map<?, ?> instances = (Map<?, ?>) instancesObj;
+            Map<Object, Object> eager = (Map<Object, Object>) eagerObj;
+            List<Object> toRestart = new ArrayList<>();
+            for (Map.Entry<?, ?> entry : instances.entrySet()) {
+                String keyStr = (entry.getKey() != null) ? entry.getKey().toString() : "";
+                if (keyStr.contains("meldLikeSyncStart") || keyStr.contains("meldKeptDownloadsStart")) {
+                    Object factory = entry.getValue();
+                    if (factory != null) {
+                        setSingleFactoryValue(factory, null);
+                        toRestart.add(factory);
+                    }
+                }
+            }
+            if (!toRestart.isEmpty()) {
+                for (Object factory : toRestart) {
+                    eager.put(factory.hashCode(), factory);
+                }
+                invokeNoArgMethod(koin, "createEagerInstances");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not restart Meld Spotify background services", t);
+        }
+    }
+
+    /**
+     * Clears {@code LocalVotes.listener} and detaches the cached HTTP client in
+     * {@code androidSpotifyImportManager} without erasing the stored {@code spotifySession}.
+     */
+    private static void detachSpotifyGlobalState() {
+        // 1. Clear LocalVotes.listener so votes don't go to the outgoing SpotifyLikeSync.
+        try {
+            Class<?> localVotesClass = Class.forName("com.meld.spotify.likes.LocalVotes");
+            clearStaticField(localVotesClass, "listener");
+        } catch (ClassNotFoundException ignored) {
+            // Upstream Metrolist does not have Meld Spotify classes.
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not clear LocalVotes.listener", t);
+        }
+
+        // 2. Detach androidSpotifyImportManager's cached SpotifyClient without calling logout()
+        //    (logout() would overwrite Settings.shared.spotifySession with "").
+        try {
+            Class<?> holderClass = Class.forName("com.metrolist.android.spotifyimport.AndroidSpotifyImportManagerKt");
+            Field lazyField = holderClass.getDeclaredField("androidSpotifyImportManager$delegate");
+            lazyField.setAccessible(true);
+            Object lazy = lazyField.get(null);
+            if (lazy != null) {
+                Object isInit = invokeNoArgMethod(lazy, "isInitialized");
+                if (Boolean.TRUE.equals(isInit)) {
+                    Object manager = invokeNoArgMethod(lazy, "getValue");
+                    if (manager != null) {
+                        Object previousClient = null;
+                        synchronized (manager) {
+                            try {
+                                Field genField = manager.getClass().getDeclaredField("sessionGeneration");
+                                genField.setAccessible(true);
+                                genField.setLong(manager, genField.getLong(manager) + 1L);
+                            } catch (Throwable ignored) {
+                            }
+                            Field clientField = manager.getClass().getDeclaredField("client");
+                            clientField.setAccessible(true);
+                            previousClient = clientField.get(manager);
+                            clientField.set(manager, null);
+                        }
+                        if (previousClient != null) {
+                            invokeNoArgMethod(previousClient, "close");
+                        }
+                    }
+                }
+            }
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not detach androidSpotifyImportManager client", t);
+        }
+    }
+
+    /**
+     * Resets static in-memory Spotify caches ({@code HeldLikes} and {@code SpotifyLikedOrder})
+     * so they immediately reload from the newly active channel's scoped preferences/database.
+     */
+    private static void resetSpotifyStaticCaches() {
+        // Reset HeldLikes cache so HeldLikes.current() reloads meldHeldLikesJson for the new channel.
+        try {
+            Class<?> heldLikesClass = Class.forName("com.meld.spotify.likes.HeldLikes");
+            clearStaticField(heldLikesClass, "loadedFrom");
+            Field heldStateField = heldLikesClass.getDeclaredField("held$delegate");
+            heldStateField.setAccessible(true);
+            Object stateObj = heldStateField.get(null);
+            if (stateObj != null) {
+                Method setValue = stateObj.getClass().getMethod("setValue", Object.class);
+                setValue.invoke(stateObj, Collections.emptyMap());
+            }
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not reset HeldLikes", t);
+        }
+
+        // Reset SpotifyLikedOrder to an empty SpotifyLikeOrderData until the new channel's sync publishes.
+        try {
+            Class<?> orderClass = Class.forName("com.meld.spotify.likes.SpotifyLikedOrder");
+            Class<?> dataClass = Class.forName("com.meld.spotify.likes.SpotifyLikeOrderData");
+            clearStaticField(orderClass, "last");
+            Constructor<?> emptyCtor = dataClass.getDeclaredConstructor();
+            emptyCtor.setAccessible(true);
+            Object emptyData = emptyCtor.newInstance();
+            Field dataStateField = orderClass.getDeclaredField("data$delegate");
+            dataStateField.setAccessible(true);
+            Object stateObj = dataStateField.get(null);
+            if (stateObj != null) {
+                Method setValue = stateObj.getClass().getMethod("setValue", Object.class);
+                setValue.invoke(stateObj, emptyData);
+            }
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not reset SpotifyLikedOrder", t);
+        }
+    }
+
+    /**
+     * Clears only Spotify's WebView cookies (leaving Google/YouTube cookies untouched), matching
+     * Meld's {@code forgetSpotifyWebSession()} so pairing a different Spotify account on another
+     * channel presents a clean Spotify login page.
+     */
+    private static void clearSpotifyWebCookies() {
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    CookieManager cookies = CookieManager.getInstance();
+                    if (cookies == null) {
+                        return;
+                    }
+                    for (String page : SPOTIFY_WEB_PAGES) {
+                        String raw = cookies.getCookie(page);
+                        if (raw == null || raw.isEmpty()) {
+                            continue;
+                        }
+                        String[] parts = raw.split(";");
+                        for (String part : parts) {
+                            int eq = part.indexOf('=');
+                            String name = (eq >= 0 ? part.substring(0, eq) : part).trim();
+                            if (!name.isEmpty()) {
+                                cookies.setCookie(page, name + "=; Max-Age=0; Path=/; Domain=.spotify.com; Secure");
+                                cookies.setCookie(page, name + "=; Max-Age=0; Path=/; Secure");
+                            }
+                        }
+                    }
+                    cookies.flush();
+                } catch (Throwable t) {
+                    Log.w(TAG, "Could not clear Spotify WebView cookies", t);
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            new Handler(Looper.getMainLooper()).post(task);
+        }
+    }
+
+    private static void cancelSingletonScopeIfPresent(Object singleton) {
+        if (singleton == null) {
+            return;
+        }
+        try {
+            Field scopeField = singleton.getClass().getDeclaredField("scope");
+            scopeField.setAccessible(true);
+            Object scope = scopeField.get(singleton);
+            if (scope != null) {
+                cancelCoroutineScope(scope);
+            }
+        } catch (NoSuchFieldException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not cancel scope for " + singleton.getClass().getSimpleName(), t);
+        }
+    }
+
+    private static void cancelCoroutineScope(Object scope) {
+        try {
+            Object ctx = invokeNoArgMethod(scope, "getCoroutineContext");
+            if (ctx == null) {
+                return;
+            }
+            Class<?> jobKeyClass = Class.forName("kotlinx.coroutines.Job$Key");
+            Field keyInstanceField = jobKeyClass.getDeclaredField("$$INSTANCE");
+            keyInstanceField.setAccessible(true);
+            Object jobKey = keyInstanceField.get(null);
+            if (jobKey == null) {
+                return;
+            }
+            Class<?> ctxKeyIface = Class.forName("kotlin.coroutines.CoroutineContext$Key");
+            Method getMethod = ctx.getClass().getMethod("get", ctxKeyIface);
+            Object job = getMethod.invoke(ctx, jobKey);
+            if (job != null) {
+                cancelJob(job);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not cancel CoroutineScope", t);
+        }
+    }
+
+    private static void cancelJob(Object job) {
+        if (job == null) {
+            return;
+        }
+        try {
+            Method cancel = job.getClass().getMethod("cancel", CancellationException.class);
+            cancel.invoke(job, new Object[]{null});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Updates {@code SongMetadataState.boundDatabase} so playback-derived metadata flows
+     * immediately switch to the new channel's database. Because the previous {@code MusicDatabase}
+     * remains open in {@link #OPEN_DATABASES}, cancelling or finishing in-flight queries never throws.
      */
     private static void rebindSongMetadataState(Object newDatabase) {
         try {
             Class<?> stateClass = Class.forName("com.metrolist.shared.state.SongMetadataState");
-            // Check if already bound to this exact instance.
             if (newDatabase != null) {
                 try {
                     Field dbField = stateClass.getDeclaredField("database");
@@ -244,8 +554,6 @@ public final class ChannelSwitchCoordinator {
                 }
             }
 
-            // Update boundDatabase StateFlow so playbackChanges/transformLatest flows immediately
-            // switch to the new channel's database (or idle cleanly if null until Koin creates it).
             try {
                 Field boundField = stateClass.getDeclaredField("boundDatabase");
                 boundField.setAccessible(true);
@@ -266,7 +574,11 @@ public final class ChannelSwitchCoordinator {
         if (KOIN_CLASSES_TO_RESET.contains(className)) {
             return true;
         }
-        if (isMusicDatabase(value)) {
+        if (isMusicDatabase(value) || isMeldDatabase(value)) {
+            return true;
+        }
+        // Reset all Meld Spotify and Meld DB DAO singletons so the paired Spotify account switches.
+        if (className.startsWith("com.meld.spotify.") || className.startsWith("com.meld.db.")) {
             return true;
         }
         // Catch anonymous/lambda implementations of LocalAudioSource or DAO wrappers.
@@ -275,8 +587,11 @@ public final class ChannelSwitchCoordinator {
         }
         Class<?>[] interfaces = value.getClass().getInterfaces();
         for (Class<?> iface : interfaces) {
-            if ("com.metrolist.shared.db.daos.DatabaseDao".equals(iface.getName())
-                    || "com.metrolist.shared.youtube.playback.LocalAudioSource".equals(iface.getName())) {
+            String ifaceName = iface.getName();
+            if ("com.metrolist.shared.db.daos.DatabaseDao".equals(ifaceName)
+                    || "com.metrolist.shared.youtube.playback.LocalAudioSource".equals(ifaceName)
+                    || ifaceName.startsWith("com.meld.spotify.")
+                    || ifaceName.startsWith("com.meld.db.")) {
                 return true;
             }
         }
@@ -294,8 +609,18 @@ public final class ChannelSwitchCoordinator {
         return false;
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<?, ?> getKoinInstancesMap() {
+    private static boolean isMeldDatabase(Object value) {
+        Class<?> c = value.getClass();
+        while (c != null && c != Object.class) {
+            if ("com.meld.db.MeldDatabase".equals(c.getName())) {
+                return true;
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private static Object getKoinInstance() {
         try {
             Class<?> globalContextClass = Class.forName("org.koin.core.context.GlobalContext");
             Object koin = null;
@@ -318,6 +643,17 @@ public final class ChannelSwitchCoordinator {
                     }
                 }
             }
+            return koin;
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to obtain Koin GlobalContext", t);
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<?, ?> getKoinInstancesMap() {
+        try {
+            Object koin = getKoinInstance();
             if (koin == null) {
                 return null;
             }

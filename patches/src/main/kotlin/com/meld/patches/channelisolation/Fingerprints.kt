@@ -132,6 +132,18 @@ internal object FileSettingsPutBooleanFingerprint : Fingerprint(
     parameters = listOf("Ljava/lang/String;", "Z"),
 )
 
+internal object FileSettingsGetIntFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidFileSettings;",
+    name = "getInt",
+    returnType = "I",
+)
+
+internal object FileSettingsPutIntFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidFileSettings;",
+    name = "putInt",
+    returnType = "V",
+)
+
 internal object FileSettingsGetLongFingerprint : Fingerprint(
     definingClass = "Lcom/metrolist/shared/settings/AndroidFileSettings;",
     name = "getLong",
@@ -142,6 +154,77 @@ internal object FileSettingsPutLongFingerprint : Fingerprint(
     definingClass = "Lcom/metrolist/shared/settings/AndroidFileSettings;",
     name = "putLong",
     returnType = "V",
+)
+
+/**
+ * Matches {@code AndroidSecureSettings} methods checking {@code secureSettingsKeys.contains(key)}
+ * so channel-scoped Spotify sessions ({@code spotifySession__ch_<hash>}) stay AES-GCM encrypted.
+ */
+internal object SecureSettingsGetStringOrNullFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidSecureSettings;",
+    name = "getStringOrNull",
+    returnType = "Ljava/lang/String;",
+    parameters = listOf("Ljava/lang/String;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Ljava/util/Set;",
+            name = "contains",
+        ),
+    ),
+)
+
+internal object SecureSettingsPutStringFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidSecureSettings;",
+    name = "putString",
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;", "Ljava/lang/String;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Ljava/util/Set;",
+            name = "contains",
+        ),
+    ),
+)
+
+internal object SecureSettingsRemoveFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidSecureSettings;",
+    name = "remove",
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Ljava/util/Set;",
+            name = "contains",
+        ),
+    ),
+)
+
+internal object SecureSettingsHasKeyFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/settings/AndroidSecureSettings;",
+    name = "hasKey",
+    returnType = "Z",
+    parameters = listOf("Ljava/lang/String;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Ljava/util/Set;",
+            name = "contains",
+        ),
+    ),
+)
+
+/**
+ * Optional Meld-only fingerprint matching {@code meld.db} database path resolution
+ * (either {@code MeldDatabase_androidKt} or R8-inlined in {@code MeldModuleKt}).
+ */
+internal object MeldDatabaseBuilderFingerprint : Fingerprint(
+    definingClass = "Lcom/meld/",
+    filters = listOf(
+        string("meld.db"),
+        methodCall(
+            definingClass = "Landroid/content/Context;",
+            name = "getDatabasePath",
+        ),
+    ),
 )
 
 /**

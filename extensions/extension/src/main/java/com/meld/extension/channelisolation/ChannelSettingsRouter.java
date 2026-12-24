@@ -39,7 +39,24 @@ public final class ChannelSettingsRouter {
             // Feed & library cache snapshots
             "lastHomePageJson",
             "lastLibraryRefreshEpoch",
-            "lastLibraryRefreshAccount"
+            "lastLibraryRefreshAccount",
+            // Meld Spotify account pairing & per-account sync/library/queue state
+            "spotifySession",
+            "spotifySpDc",
+            "meldSpotifyAccount",
+            "meldSpotifyHashes",
+            "meldSpotifyLikesAccount",
+            "meldSpotifyLikesFingerprint",
+            "meldSpotifyLikesSyncedAt",
+            "meldSpotifyLikesFirstImportAt",
+            "meldSpotifyLikeOriginsVersion",
+            "meldHeldLikesJson",
+            "meldManualMatches",
+            "meldSpotifyQueueSource",
+            "meldSpotifySorts",
+            "meldSpotifyHomeOrder",
+            "meldSpotifyAutoOrder",
+            "meldSpotifyKeptDownloads"
     )));
 
     private static volatile Field cachedFilesField;
@@ -53,6 +70,18 @@ public final class ChannelSettingsRouter {
      */
     public static boolean isIsolatedKey(String key) {
         return key != null && ISOLATED_KEYS.contains(key);
+    }
+
+    /**
+     * Hooked into {@code AndroidSecureSettings} so channel-scoped Spotify credentials
+     * ({@code spotifySession__ch_<hash>}, {@code spotifySpDc__ch_<hash>}) stay AES-GCM
+     * Keystore-encrypted rather than falling back to plaintext DataStore.
+     */
+    public static boolean isSecureKey(boolean alreadySecure, String key) {
+        if (alreadySecure) {
+            return true;
+        }
+        return key != null && (key.startsWith("spotifySession__ch_") || key.startsWith("spotifySpDc__ch_"));
     }
 
     /**

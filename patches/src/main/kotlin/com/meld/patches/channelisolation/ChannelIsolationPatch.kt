@@ -9,6 +9,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.meld.patches.shared.Constants.COMPATIBILITY_MELD
 import com.meld.patches.shared.Constants.COMPATIBILITY_METROLIST
 
@@ -20,7 +21,7 @@ private const val SWITCH_COORDINATOR_CLASS = "Lcom/meld/extension/channelisolati
 @Suppress("unused")
 val channelIsolationPatch = patch(
     name = "Channel Isolation",
-    description = "Per-channel local data isolation for listening history, search, playlists, and queue.",
+    description = "Per-channel local data isolation for listening history, search, playlists, queue, and paired Spotify accounts.",
     default = true,
 ) {
     compatibleWith(
@@ -39,10 +40,13 @@ val channelIsolationPatch = patch(
             """,
         )
 
-        // 2. Partition Room MusicDatabase filename per active channel in getDatabaseBuilder and
-        //    checkAndroidDatabaseVersion, keeping existing song.db bound to the primary channel.
-        hookDatabasePathLookup(GetDatabaseBuilderFingerprint.method)
-        hookDatabasePathLookup(CheckAndroidDatabaseVersionFingerprint.method)
+        // 2. Partition Room MusicDatabase (song.db) and Meld's Spotify database (meld.db) per active
+        //    channel, keeping existing song.db and meld.db bound to the primary channel.
+        hookDatabasePathLookup(GetDatabaseBuilderFingerprint.method, "song.db")
+        hookDatabasePathLookup(CheckAndroidDatabaseVersionFingerprint.method, "song.db")
+        MeldDatabaseBuilderFingerprint.methodOrNull?.let { meldDbMethod ->
+            hookDatabasePathLookup(meldDbMethod, "meld.db")
+        }
 
         // 3. Observe YouTube channel session activation/transitions in AuthManager.syncToInnerTube.
         AuthManagerSyncToInnerTubeFingerprint.method.apply {
@@ -97,16 +101,24 @@ val channelIsolationPatch = patch(
             )
         }
 
-        // 5. Namespace channel-isolated preference keys in AndroidFileSettings while keeping all
-        //    global app settings (theme, audio quality, lyrics, scrobbling, downloads/cache config) shared.
+        // 5. Namespace channel-isolated preference keys (including per-channel Spotify pairing) in
+        //    AndroidFileSettings while keeping all global app settings shared, and keep scoped
+        //    Spotify sessions AES-GCM encrypted in AndroidSecureSettings.
         hookFileSettingsKey(FileSettingsGetStringOrNullFingerprint.method)
         hookFileSettingsKey(FileSettingsPutStringFingerprint.method)
         hookFileSettingsKey(FileSettingsRemoveFingerprint.method)
         hookFileSettingsKey(FileSettingsHasKeyFingerprint.method)
         hookFileSettingsKey(FileSettingsGetBooleanFingerprint.method)
         hookFileSettingsKey(FileSettingsPutBooleanFingerprint.method)
+        hookFileSettingsKey(FileSettingsGetIntFingerprint.method)
+        hookFileSettingsKey(FileSettingsPutIntFingerprint.method)
         hookFileSettingsKey(FileSettingsGetLongFingerprint.method)
         hookFileSettingsKey(FileSettingsPutLongFingerprint.method)
+
+        hookSecureSettingsContains(SecureSettingsGetStringOrNullFingerprint.method)
+        hookSecureSettingsContains(SecureSettingsPutStringFingerprint.method)
+        hookSecureSettingsContains(SecureSettingsRemoveFingerprint.method)
+        hookSecureSettingsContains(SecureSettingsHasKeyFingerprint.method)
 
         // 6. Track open MusicDatabase instances, rebind SongMetadataState, and keep downloaded
         //    song / audio cache metadata synchronized across all channel databases.
@@ -149,15 +161,30 @@ val channelIsolationPatch = patch(
 
 /**
  * Inserts a {@code ChannelIsolationManager.resolveDatabaseName(context, dbName)} call directly
- * before {@code Context.getDatabasePath(String)} in database builder / version check methods.
+ * before the {@code Context.getDatabasePath(String)} call associated with {@code targetDbName}.
  */
-private fun hookDatabasePathLookup(method: MutableMethod) {
+private fun hookDatabasePathLookup(
+    method: MutableMethod,
+    targetDbName: String,
+) {
     val instructions = method.implementation!!.instructions
-    val callIndex = instructions.indexOfFirst { insn ->
-        val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
-        ref?.definingClass == "Landroid/content/Context;" && ref.name == "getDatabasePath"
+    val dbStringIndex = instructions.indexOfFirst { insn ->
+        val ref = (insn as? ReferenceInstruction)?.reference as? StringReference
+        ref?.string == targetDbName
     }
-    require(callIndex >= 0) { "Context.getDatabasePath not found in ${method.definingClass}->${method.name}" }
+    require(dbStringIndex >= 0) { "\"$targetDbName\" string not found in ${method.definingClass}->${method.name}" }
+
+    var callIndex = -1
+    for (i in (dbStringIndex + 1) until instructions.size) {
+        val ref = (instructions[i] as? ReferenceInstruction)?.reference as? MethodReference
+        if (ref?.definingClass == "Landroid/content/Context;" && ref.name == "getDatabasePath") {
+            callIndex = i
+            break
+        }
+    }
+    require(callIndex >= 0) {
+        "Context.getDatabasePath after \"$targetDbName\" not found in ${method.definingClass}->${method.name}"
+    }
 
     val callInsn = instructions[callIndex] as FiveRegisterInstruction
     val contextReg = callInsn.registerC
@@ -197,6 +224,33 @@ private fun hookFileSettingsKey(method: MutableMethod) {
         """
             invoke-static {p0, p$keyReg}, $SETTINGS_ROUTER_CLASS->scopeKeyForFileSettings(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;
             move-result-object p$keyReg
+        """,
+    )
+}
+
+/**
+ * Extends {@code secureSettingsKeys.contains(key)} inside {@code AndroidSecureSettings} so
+ * channel-scoped Spotify credential keys ({@code spotifySession__ch_*}) remain AES-GCM encrypted.
+ */
+private fun hookSecureSettingsContains(method: MutableMethod) {
+    val instructions = method.implementation!!.instructions
+    val containsIndex = instructions.indexOfFirst { insn ->
+        val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
+        ref?.definingClass == "Ljava/util/Set;" && ref.name == "contains"
+    }
+    require(containsIndex >= 0) { "Set.contains not found in ${method.definingClass}->${method.name}" }
+    require(containsIndex + 1 < instructions.size && instructions[containsIndex + 1].opcode == Opcode.MOVE_RESULT) {
+        "move-result after Set.contains not found in ${method.definingClass}->${method.name}"
+    }
+
+    val keyReg = (instructions[containsIndex] as FiveRegisterInstruction).registerD
+    val boolReg = (instructions[containsIndex + 1] as OneRegisterInstruction).registerA
+
+    method.addInstructions(
+        containsIndex + 2,
+        """
+            invoke-static {v$boolReg, v$keyReg}, $SETTINGS_ROUTER_CLASS->isSecureKey(ZLjava/lang/String;)Z
+            move-result v$boolReg
         """,
     )
 }

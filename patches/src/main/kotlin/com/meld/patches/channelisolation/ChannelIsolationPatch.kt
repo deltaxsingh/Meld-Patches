@@ -1,0 +1,201 @@
+package com.meld.patches.channelisolation
+
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
+import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.meld.patches.shared.Constants.COMPATIBILITY_MELD
+import com.meld.patches.shared.Constants.COMPATIBILITY_METROLIST
+
+private const val MANAGER_CLASS = "Lcom/meld/extension/channelisolation/ChannelIsolationManager;"
+private const val SETTINGS_ROUTER_CLASS = "Lcom/meld/extension/channelisolation/ChannelSettingsRouter;"
+private const val DOWNLOAD_SYNC_CLASS = "Lcom/meld/extension/channelisolation/DownloadMetadataSync;"
+private const val SWITCH_COORDINATOR_CLASS = "Lcom/meld/extension/channelisolation/ChannelSwitchCoordinator;"
+
+@Suppress("unused")
+val channelIsolationPatch = patch(
+    name = "Channel Isolation",
+    description = "Per-channel local data isolation for listening history, search, playlists, and queue.",
+    default = true,
+) {
+    compatibleWith(
+        COMPATIBILITY_MELD,
+        COMPATIBILITY_METROLIST,
+    )
+
+    extendWith("extensions/extension.mpe")
+
+    execute {
+        // 1. Initialize channel isolation state early in Application.onCreate() before Settings/Koin init.
+        AppOnCreateFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p0}, $MANAGER_CLASS->init(Landroid/content/Context;)V
+            """,
+        )
+
+        // 2. Partition Room MusicDatabase filename per active channel in getDatabaseBuilder and
+        //    checkAndroidDatabaseVersion, keeping existing song.db bound to the primary channel.
+        hookDatabasePathLookup(GetDatabaseBuilderFingerprint.method)
+        hookDatabasePathLookup(CheckAndroidDatabaseVersionFingerprint.method)
+
+        // 3. Observe YouTube channel session activation/transitions in AuthManager.syncToInnerTube.
+        AuthManagerSyncToInnerTubeFingerprint.method.apply {
+            val isStatic = AccessFlags.STATIC.isSet(accessFlags)
+            val dataSyncReg = if (isStatic) "p2" else "p3"
+            val authUserReg = if (isStatic) "p3" else "p4"
+            addInstructions(
+                0,
+                """
+                    invoke-static {$dataSyncReg, $authUserReg}, $SWITCH_COORDINATOR_CLASS->onSessionSynced(Ljava/lang/String;Ljava/lang/String;)V
+                """,
+            )
+        }
+
+        // 4. Hook the existing channel switcher commit flow in LoginScreen$finalizeLogin right
+        //    after WebView cleanup and before the isSwitchingChannel branch.
+        LoginScreenFinalizeLoginFingerprint.method.apply {
+            val instructions = implementation!!.instructions
+            val clearFormIndex = instructions.indexOfFirst { insn ->
+                val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
+                ref?.definingClass == "Landroid/webkit/WebView;" && ref.name == "clearFormData"
+            }
+            require(clearFormIndex >= 0) { "clearFormData call not found in LoginScreen\$finalizeLogin" }
+
+            // Immediately after WebView cleanup is `if-eqz vIsSwitching, :relaunch`.
+            var ifEqzIndex = -1
+            for (i in (clearFormIndex + 1) until instructions.size) {
+                if (instructions[i].opcode == Opcode.IF_EQZ) {
+                    ifEqzIndex = i
+                    break
+                }
+            }
+            require(ifEqzIndex >= 0) { "isSwitchingChannel branch not found in LoginScreen\$finalizeLogin" }
+            val isSwitchingReg = (instructions[ifEqzIndex] as OneRegisterInstruction).registerA
+
+            // Locate `context.getPackageManager()` in the relaunch branch to obtain the live Context register.
+            var contextReg = -1
+            for (i in (ifEqzIndex + 1) until instructions.size) {
+                val ref = (instructions[i] as? ReferenceInstruction)?.reference as? MethodReference
+                if (ref?.definingClass == "Landroid/content/Context;" && ref.name == "getPackageManager") {
+                    contextReg = (instructions[i] as FiveRegisterInstruction).registerC
+                    break
+                }
+            }
+            require(contextReg >= 0) { "Context register not found in LoginScreen\$finalizeLogin" }
+
+            addInstructions(
+                ifEqzIndex,
+                """
+                    invoke-static {v$contextReg, v$isSwitchingReg}, $SWITCH_COORDINATOR_CLASS->onLoginFinalized(Landroid/content/Context;Z)V
+                """,
+            )
+        }
+
+        // 5. Namespace channel-isolated preference keys in AndroidFileSettings while keeping all
+        //    global app settings (theme, audio quality, lyrics, scrobbling, downloads/cache config) shared.
+        hookFileSettingsKey(FileSettingsGetStringOrNullFingerprint.method)
+        hookFileSettingsKey(FileSettingsPutStringFingerprint.method)
+        hookFileSettingsKey(FileSettingsRemoveFingerprint.method)
+        hookFileSettingsKey(FileSettingsHasKeyFingerprint.method)
+        hookFileSettingsKey(FileSettingsGetBooleanFingerprint.method)
+        hookFileSettingsKey(FileSettingsPutBooleanFingerprint.method)
+        hookFileSettingsKey(FileSettingsGetLongFingerprint.method)
+        hookFileSettingsKey(FileSettingsPutLongFingerprint.method)
+
+        // 6. Keep downloaded song and audio cache metadata synchronized across all channel databases.
+        AudioCacheManagerInitFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p1}, $DOWNLOAD_SYNC_CLASS->onAudioCacheManagerCreated(Landroid/content/Context;)V
+            """,
+        )
+
+        UpsertCachedAudioFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p1}, $DOWNLOAD_SYNC_CLASS->onCachedAudioUpserted(Ljava/lang/Object;)V
+            """,
+        )
+
+        AudioCacheManagerDeleteEntryFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p1}, $DOWNLOAD_SYNC_CLASS->onCachedAudioRemoved(Ljava/lang/Object;)V
+            """,
+        )
+
+        AudioCacheManagerClearAudioFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p1}, $DOWNLOAD_SYNC_CLASS->onCachedAudioRemoved(Ljava/lang/Object;)V
+            """,
+        )
+
+        AudioCacheManagerClearCacheFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {}, $DOWNLOAD_SYNC_CLASS->onAudioCacheCleared()V
+            """,
+        )
+    }
+}
+
+/**
+ * Inserts a {@code ChannelIsolationManager.resolveDatabaseName(context, dbName)} call directly
+ * before {@code Context.getDatabasePath(String)} in database builder / version check methods.
+ */
+private fun hookDatabasePathLookup(method: MutableMethod) {
+    val instructions = method.implementation!!.instructions
+    val callIndex = instructions.indexOfFirst { insn ->
+        val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
+        ref?.definingClass == "Landroid/content/Context;" && ref.name == "getDatabasePath"
+    }
+    require(callIndex >= 0) { "Context.getDatabasePath not found in ${method.definingClass}->${method.name}" }
+
+    val callInsn = instructions[callIndex] as FiveRegisterInstruction
+    val contextReg = callInsn.registerC
+    val dbNameReg = callInsn.registerD
+
+    method.addInstructions(
+        callIndex,
+        """
+            invoke-static {v$contextReg, v$dbNameReg}, $MANAGER_CLASS->resolveDatabaseName(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;
+            move-result-object v$dbNameReg
+        """,
+    )
+}
+
+/**
+ * Rewrites the {@code String} preference key parameter of an {@code AndroidFileSettings} method
+ * via {@code ChannelSettingsRouter.scopeKeyForFileSettings(this, key)}.
+ *
+ * Dynamically locates the {@code Ljava/lang/String;} parameter register (accounting for wide
+ * {@code J}/{@code D} parameters and R8 parameter reordering).
+ */
+private fun hookFileSettingsKey(method: MutableMethod) {
+    var regIndex = 1 // p0 is `this`
+    var keyReg = -1
+    for (paramType in method.parameterTypes) {
+        val typeStr = paramType.toString()
+        if (typeStr == "Ljava/lang/String;") {
+            keyReg = regIndex
+            break
+        }
+        regIndex += if (typeStr == "J" || typeStr == "D") 2 else 1
+    }
+    require(keyReg >= 0) { "String key parameter not found in ${method.definingClass}->${method.name}" }
+
+    method.addInstructions(
+        0,
+        """
+            invoke-static {p0, p$keyReg}, $SETTINGS_ROUTER_CLASS->scopeKeyForFileSettings(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;
+            move-result-object p$keyReg
+        """,
+    )
+}

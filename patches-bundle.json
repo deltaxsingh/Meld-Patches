@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-24T20:05:29",
-  "description": "## [1.0.0-dev.3](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.2...v1.0.0-dev.3) (2026-12-24)\n\n### ✨ New Features\n\n* isolate paired Spotify account and Meld database per YouTube channel ([2f32f04](https://github.com/deltaxsingh/Meld-Patches/commit/2f32f04e2e97b5305f64dc9911404708aeda7513))",
-  "download_url": "https://github.com/deltaxsingh/Meld-Patches/releases/download/v1.0.0-dev.3/patches-1.0.0-dev.3.mpp",
+  "created_at": "2026-12-26T11:14:08",
+  "description": "## [1.0.0-dev.4](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.3...v1.0.0-dev.4) (2026-12-26)\n\n### ✨ New Features\n\n* add streamlined native channel switcher dialog with paired Spotify info ([68fe379](https://github.com/deltaxsingh/Meld-Patches/commit/68fe37957f6bdc2f5563059ab4f780c7ab3d4ab1))",
+  "download_url": "https://github.com/deltaxsingh/Meld-Patches/releases/download/v1.0.0-dev.4/patches-1.0.0-dev.4.mpp",
   "signature_download_url": "",
-  "version": "1.0.0-dev.3"
+  "version": "1.0.0-dev.4"
 }

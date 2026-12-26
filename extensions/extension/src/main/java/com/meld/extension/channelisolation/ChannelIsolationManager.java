@@ -158,9 +158,10 @@ public final class ChannelIsolationManager {
     }
 
     /**
-     * Mirrors Meld/Metrolist's {@code sanitizeDataSyncId}: trims whitespace and strips a trailing
-     * {@code "||"} suffix when no user/page token follows it, while preserving {@code "<page>||<user>"}
-     * for brand channels.
+     * Mirrors Meld/Metrolist's {@code TokenLoginScreenKt.sanitizeDataSyncId}:
+     * trims whitespace, takes the segment before {@code "||"} when non-blank (e.g. brand channel
+     * {@code "<pageId>||<userId>"} -> {@code "<pageId>"}), or falls back to the segment after
+     * {@code "||"} when the prefix is blank (e.g. {@code "||<userId>"} -> {@code "<userId>"}).
      */
     public static String sanitizeDataSyncId(String raw) {
         if (raw == null) {
@@ -170,10 +171,16 @@ public final class ChannelIsolationManager {
         if (trimmed.isEmpty()) {
             return null;
         }
-        if (trimmed.endsWith("||")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 2).trim();
+        int sep = trimmed.indexOf("||");
+        if (sep >= 0) {
+            String before = trimmed.substring(0, sep).trim();
+            if (!before.isEmpty()) {
+                return before;
+            }
+            String after = trimmed.substring(sep + 2).trim();
+            return after.isEmpty() ? null : after;
         }
-        return trimmed.isEmpty() ? null : trimmed;
+        return trimmed;
     }
 
     /**

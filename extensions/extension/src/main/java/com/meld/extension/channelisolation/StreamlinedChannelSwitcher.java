@@ -804,6 +804,8 @@ public final class StreamlinedChannelSwitcher {
             final String targetDataSyncId = item.resolveSelectionDataSyncId(creds.dataSyncId);
             ChannelDebugLog.log("Switcher", "Tapped channel \"" + item.displayName()
                     + "\" target=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(targetDataSyncId, creds.authUser))
+                    + " rawHasSep=" + (item.dataSyncId != null && item.dataSyncId.contains("||"))
+                    + " hasPageId=" + !isBlank(item.pageId)
                     + " hasSigninUrl=" + !isBlank(item.signinUrl));
 
             if (isBlank(targetDataSyncId)) {

@@ -1,3 +1,9 @@
+## [1.0.0-dev.7](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.6...v1.0.0-dev.7) (2026-12-26)
+
+### 🐛 Bug Fixes
+
+* resolve personal channel ID independently and match Meld switcher dialog styling ([b19fb82](https://github.com/deltaxsingh/Meld-Patches/commit/b19fb820f7683842311859441abaca78242bea85))
+
 ## [1.0.0-dev.6](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.5...v1.0.0-dev.6) (2026-12-26)
 
 ### 🐛 Bug Fixes

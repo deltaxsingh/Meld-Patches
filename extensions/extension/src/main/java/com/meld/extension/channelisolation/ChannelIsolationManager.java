@@ -71,12 +71,17 @@ public final class ChannelIsolationManager {
                 lifecycleRegistered = true;
             }
             if (!initialized) {
+                ChannelDebugLog.init(appContext);
                 SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 primaryChannelId = trimToNull(prefs.getString(KEY_PRIMARY_CHANNEL, null));
                 activeChannelId = trimToNull(prefs.getString(KEY_ACTIVE_CHANNEL, null));
                 initialized = true;
-                Log.i(TAG, "Initialized: primary=" + mask(primaryChannelId)
-                        + " active=" + mask(activeChannelId));
+                String msg = "Initialized: primary=" + mask(primaryChannelId)
+                        + " active=" + mask(activeChannelId)
+                        + " songDb=" + computeDatabaseNameLocked(DEFAULT_DB_NAME)
+                        + " meldDb=" + computeMeldDatabaseNameLocked(DEFAULT_MELD_DB_NAME);
+                Log.i(TAG, msg);
+                ChannelDebugLog.log("Manager", msg);
             }
         }
     }
@@ -187,12 +192,14 @@ public final class ChannelIsolationManager {
                 persistChannelsLocked();
                 recordDatabaseNameLocked(DEFAULT_DB_NAME);
                 Log.i(TAG, "Bound existing primary channel: " + mask(channelKey));
+                ChannelDebugLog.log("Manager", "Bound primary channel=" + mask(channelKey));
                 return false;
             }
             if (activeChannelId == null) {
                 activeChannelId = channelKey;
                 pendingChannelId = null;
                 persistChannelsLocked();
+                ChannelDebugLog.log("Manager", "Set initial active channel=" + mask(channelKey));
                 return false;
             }
             if (channelKey.equals(activeChannelId)) {
@@ -201,6 +208,7 @@ public final class ChannelIsolationManager {
             }
             pendingChannelId = channelKey;
             Log.i(TAG, "Staged channel switch: " + mask(activeChannelId) + " -> " + mask(channelKey));
+            ChannelDebugLog.log("Manager", "Staged switch: " + mask(activeChannelId) + " -> " + mask(channelKey));
             return true;
         }
     }

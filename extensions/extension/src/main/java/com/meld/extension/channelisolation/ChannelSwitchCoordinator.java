@@ -125,10 +125,13 @@ public final class ChannelSwitchCoordinator {
 
         // Only perform the full isolation teardown/reload if the active channel actually changed.
         if (!ChannelIsolationManager.hasPendingChannelSwitch()) {
+            ChannelDebugLog.log("Coordinator", "onLoginFinalized skipped (no pending switch, isSwitching=" + isSwitchingChannel + ")");
             return;
         }
 
         try {
+            ChannelDebugLog.log("Coordinator", "onLoginFinalized begin isSwitching=" + isSwitchingChannel
+                    + " active=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.getActiveChannelId()));
             // 1. Immediately stop active playback and clear/swap the playback queue.
             stopPlaybackAndService(effectiveCtx);
 
@@ -146,6 +149,10 @@ public final class ChannelSwitchCoordinator {
             ChannelIsolationManager.commitPendingChannel();
             String targetSongDb = ChannelIsolationManager.getActiveDatabaseName();
             String targetMeldDb = ChannelIsolationManager.getActiveMeldDatabaseName();
+            ChannelDebugLog.log("Coordinator", "Committed channel="
+                    + ChannelDebugLog.maskChannel(ChannelIsolationManager.getActiveChannelId())
+                    + " songDb=" + previousSongDb + "->" + targetSongDb
+                    + " meldDb=" + previousMeldDb + "->" + targetMeldDb);
 
             // 5. Swap Koin's YouTube + Spotify singletons without closing previous Room databases
             //    so in-flight/cancelling coroutines never throw "Database is closed".
@@ -182,10 +189,12 @@ public final class ChannelSwitchCoordinator {
             // 12. For the in-app channel switcher, schedule a live ViewModelStore clear +
             //     Activity.recreate() right after onNavigateBack() pops the LoginScreen.
             if (isSwitchingChannel) {
+                ChannelDebugLog.log("Coordinator", "Scheduling live Activity reload");
                 scheduleLiveActivityReload(effectiveCtx);
             }
         } catch (Throwable t) {
             Log.e(TAG, "Failed completing channel switch transition", t);
+            ChannelDebugLog.log("Coordinator", "onLoginFinalized failed", t);
         }
     }
 

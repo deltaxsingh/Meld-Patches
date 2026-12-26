@@ -77,6 +77,7 @@ public final class StreamlinedChannelSwitcher {
     private static final int COLOR_SUBTITLE = 0xFF9AA3B2;
     private static final int COLOR_ACTIVE_SUBTITLE = 0xFFC8D6EA;
     private static final int COLOR_ACCENT = 0xFFA8C7FA;
+    private static final int COLOR_DEBUG_PILL_BG = 0xFF2B3445;
     private static final int COLOR_RADIO_UNSELECTED = 0xFF7D8798;
     private static final int COLOR_SPOTIFY_CONNECTED = 0xFF1ED760;
     private static final int COLOR_SPOTIFY_CONNECTED_ACTIVE = 0xFF69F0AE;
@@ -110,10 +111,18 @@ public final class StreamlinedChannelSwitcher {
         try {
             Object state = findAccountMenuMutableState(onCloseLambda);
             if (state != null) {
+                WeakReference<Object> prev = accountMenuStateRef;
+                boolean changed = (prev == null || prev.get() != state);
                 accountMenuStateRef = new WeakReference<>(state);
+                if (changed && ChannelDebugLog.isEnabled()) {
+                    ChannelDebugLog.log("AccountMenu", "Captured showAccountMenu state (" + state.getClass().getSimpleName() + ")");
+                }
+            } else if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("AccountMenu", "No MutableState found in onClose lambda (" + onCloseLambda.getClass().getName() + ")");
             }
         } catch (Throwable t) {
             Log.w(TAG, "Unable to inspect AccountMenu onClose state", t);
+            ChannelDebugLog.log("AccountMenu", "Failed inspecting onClose state", t);
         }
     }
 
@@ -136,6 +145,7 @@ public final class StreamlinedChannelSwitcher {
             }
             Class<?> fn0Class = Class.forName("kotlin.jvm.functions.Function0");
             if (!fn0Class.isInstance(originalFn)) {
+                ChannelDebugLog.log("AccountMenu", "wrap skipped: not Function0 (" + originalFn.getClass().getName() + ")");
                 return originalFn;
             }
             final Method invokeMethod = fn0Class.getMethod("invoke");
@@ -147,6 +157,7 @@ public final class StreamlinedChannelSwitcher {
                         public Object invoke(Object proxyObj, Method method, Object[] args) throws Throwable {
                             String name = method.getName();
                             if ("invoke".equals(name) && (args == null || args.length == 0)) {
+                                ChannelDebugLog.log("AccountMenu", "Profile avatar tapped -> invoking onSwitchChannel");
                                 openedFromAccountMenuPending = true;
                                 try {
                                     return invokeMethod.invoke(originalFn);
@@ -170,9 +181,13 @@ public final class StreamlinedChannelSwitcher {
             synchronized (SWITCH_WRAPPER_CACHE) {
                 SWITCH_WRAPPER_CACHE.put(originalFn, proxy);
             }
+            if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("AccountMenu", "Wrapped onNavigateToSwitchChannel lambda");
+            }
             return proxy;
         } catch (Throwable t) {
             Log.w(TAG, "Could not wrap AccountMenu switch callback", t);
+            ChannelDebugLog.log("AccountMenu", "Could not wrap switch callback", t);
             return originalFn;
         }
     }
@@ -188,6 +203,7 @@ public final class StreamlinedChannelSwitcher {
             return false;
         }
         if (bypassToWebSwitcher) {
+            ChannelDebugLog.log("Navigator", "Bypass flag set -> allowing WebView Screen.SwitchChannel");
             bypassToWebSwitcher = false;
             return false;
         }
@@ -195,12 +211,41 @@ public final class StreamlinedChannelSwitcher {
         try {
             final Activity activity = ChannelIsolationManager.getCurrentActivity();
             if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                ChannelDebugLog.log("Navigator", "Cannot intercept SwitchChannel: no active foreground Activity");
                 return false;
             }
             final SessionCredentials creds = readCurrentCredentials();
             if (creds == null || !creds.isSignedIn()) {
+                String reason = (creds == null)
+                        ? "Settings.shared unavailable"
+                        : ("Not signed in (cookieLen=" + creds.cookie.length()
+                        + " sapisid=" + creds.hasSapisid()
+                        + " p3=" + creds.has3Papisid()
+                        + " p1=" + creds.has1Papisid() + ")");
+                ChannelDebugLog.log("Navigator", "Declining interception: " + reason);
+                if (ChannelDebugLog.isEnabled()) {
+                    ChannelDebugLog.showDebugDialog(
+                            activity,
+                            "Channel Switcher Debug (Pre-check Failed)",
+                            reason,
+                            new Runnable() {
+                                @Override
+                                public void run() {
+                                    fallbackToWebSwitcher(navigator, screen, "user opened web switcher from debug dialog");
+                                }
+                            }
+                    );
+                    return true;
+                }
                 return false;
             }
+
+            ChannelDebugLog.log("Navigator", "Intercepted Screen.SwitchChannel fromAccountMenu=" + openedFromAccountMenu
+                    + " dataSync=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(creds.dataSyncId, creds.authUser))
+                    + " authUser=" + (isBlank(creds.authUser) ? "0" : creds.authUser)
+                    + " cookieLen=" + creds.cookie.length()
+                    + " hasMeldSpotify=" + hasMeldSpotify());
+
             Runnable showTask = new Runnable() {
                 @Override
                 public void run() {
@@ -215,6 +260,7 @@ public final class StreamlinedChannelSwitcher {
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "Streamlined switcher interception failed; falling back to WebView", t);
+            ChannelDebugLog.log("Navigator", "Interception threw exception", t);
             return false;
         }
     }
@@ -274,8 +320,10 @@ public final class StreamlinedChannelSwitcher {
         // Immediately display cached channels if available for the same Google account.
         List<ChannelItem> cached = loadCachedChannels(creds.ownerKey);
         if (cached != null && !cached.isEmpty()) {
+            ChannelDebugLog.log("Switcher", "Showing " + cached.size() + " cached channels immediately");
             session.renderChannels(cached);
         } else {
+            ChannelDebugLog.log("Switcher", "No cached channels for owner -> showing loading spinner");
             session.renderLoading();
         }
 
@@ -283,8 +331,9 @@ public final class StreamlinedChannelSwitcher {
             dialog.show();
         } catch (Throwable t) {
             Log.w(TAG, "Failed showing streamlined switcher dialog; falling back to WebView", t);
+            ChannelDebugLog.log("Switcher", "dialog.show() failed", t);
             activeDialogRef = null;
-            fallbackToWebSwitcher(navigator, screen);
+            fallbackToWebSwitcher(navigator, screen, "dialog.show() threw " + t.getClass().getSimpleName());
             return;
         }
 
@@ -308,7 +357,8 @@ public final class StreamlinedChannelSwitcher {
         }
     }
 
-    private static void fallbackToWebSwitcher(final Object navigator, final Object screen) {
+    private static void fallbackToWebSwitcher(final Object navigator, final Object screen, final String reason) {
+        ChannelDebugLog.log("Switcher", "Falling back to WebView Screen.SwitchChannel: " + reason);
         if (navigator == null || screen == null) {
             return;
         }
@@ -326,6 +376,7 @@ public final class StreamlinedChannelSwitcher {
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "Fallback navigation to Screen.SwitchChannel failed", t);
+                    ChannelDebugLog.log("Switcher", "Fallback navigate() failed", t);
                 }
             }
         };
@@ -339,10 +390,12 @@ public final class StreamlinedChannelSwitcher {
     private static void reopenAccountMenu() {
         WeakReference<Object> ref = accountMenuStateRef;
         if (ref == null) {
+            ChannelDebugLog.log("AccountMenu", "reopenAccountMenu skipped: state ref is null");
             return;
         }
         final Object state = ref.get();
         if (state == null) {
+            ChannelDebugLog.log("AccountMenu", "reopenAccountMenu skipped: state GC'd");
             return;
         }
         MAIN_HANDLER.post(new Runnable() {
@@ -351,8 +404,10 @@ public final class StreamlinedChannelSwitcher {
                 try {
                     Method setValue = state.getClass().getMethod("setValue", Object.class);
                     setValue.invoke(state, Boolean.TRUE);
+                    ChannelDebugLog.log("AccountMenu", "Reopened AccountMenu via showAccountMenu=true");
                 } catch (Throwable t) {
                     Log.w(TAG, "Could not reopen AccountMenu", t);
+                    ChannelDebugLog.log("AccountMenu", "Failed reopening AccountMenu", t);
                 }
             }
         });
@@ -439,12 +494,72 @@ public final class StreamlinedChannelSwitcher {
             bg.setStroke(dp(activity, 1), COLOR_DIALOG_STROKE);
             root.setBackground(bg);
 
+            // Header row: title + optional Debug pill (visible when Debug mode option is enabled)
+            LinearLayout headerRow = new LinearLayout(activity);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
             TextView title = new TextView(activity);
             title.setText("Choose a YouTube channel");
             title.setTextColor(COLOR_TITLE);
             title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            root.addView(title);
+            // Long-pressing the title always opens the Debug Log Viewer, even when Debug mode is off.
+            title.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    ChannelDebugLog.showDebugDialog(activity, "Channel Isolation Debug Log", null, null);
+                    return true;
+                }
+            });
+            headerRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (ChannelDebugLog.isEnabled()) {
+                TextView debugPill = new TextView(activity);
+                debugPill.setText("Debug");
+                debugPill.setTextColor(COLOR_ACCENT);
+                debugPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                debugPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                debugPill.setPadding(dp(activity, 10), dp(activity, 5), dp(activity, 10), dp(activity, 5));
+                debugPill.setClickable(true);
+                debugPill.setFocusable(true);
+                GradientDrawable pillBg = new GradientDrawable();
+                pillBg.setColor(COLOR_DEBUG_PILL_BG);
+                pillBg.setCornerRadius(dp(activity, 12));
+                GradientDrawable pillMask = new GradientDrawable();
+                pillMask.setColor(Color.WHITE);
+                pillMask.setCornerRadius(dp(activity, 12));
+                debugPill.setBackground(new RippleDrawable(ColorStateList.valueOf(COLOR_RIPPLE), pillBg, pillMask));
+                debugPill.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        ChannelDebugLog.showDebugDialog(
+                                activity,
+                                "Channel Isolation Debug Log",
+                                null,
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        suppressReopenAccountMenu = true;
+                                        safeDismissDialog();
+                                        fallbackToWebSwitcher(navigator, screen, "manual web switcher from debug pill");
+                                    }
+                                }
+                        );
+                    }
+                });
+                LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                pillLp.leftMargin = dp(activity, 8);
+                headerRow.addView(debugPill, pillLp);
+            }
+
+            root.addView(headerRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
 
             TextView subtitle = new TextView(activity);
             subtitle.setText(showSpotifyPairing
@@ -521,6 +636,8 @@ public final class StreamlinedChannelSwitcher {
 
             String currentChannelKey = ChannelIsolationManager.normalizeChannelId(creds.dataSyncId, creds.authUser);
             int activeIndex = resolveActiveIndex(items, currentChannelKey);
+            ChannelDebugLog.log("Switcher", "Rendering " + items.size() + " channels (activeIndex=" + activeIndex
+                    + ", current=" + ChannelDebugLog.maskChannel(currentChannelKey) + ")");
 
             for (int i = 0; i < items.size(); i++) {
                 final int index = i;
@@ -679,17 +796,18 @@ public final class StreamlinedChannelSwitcher {
                 return;
             }
             if (isActive) {
-                // Tapping the already-active channel acts like back: dismiss & reopen Account Menu if applicable.
+                ChannelDebugLog.log("Switcher", "Tapped active channel \"" + item.displayName() + "\" -> closing");
                 safeDismissDialog();
                 return;
             }
 
             final String targetDataSyncId = item.resolveSelectionDataSyncId(creds.dataSyncId);
+            ChannelDebugLog.log("Switcher", "Tapped channel \"" + item.displayName()
+                    + "\" target=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(targetDataSyncId, creds.authUser))
+                    + " hasSigninUrl=" + !isBlank(item.signinUrl));
+
             if (isBlank(targetDataSyncId)) {
-                // Channel requires interactive sign-in URL; fall back automatically to WebView switcher.
-                suppressReopenAccountMenu = true;
-                safeDismissDialog();
-                fallbackToWebSwitcher(navigator, screen);
+                handleFallbackOrDebug("Selected channel lacks dataSyncId/pageId (requires interactive signinUrl)");
                 return;
             }
 
@@ -724,6 +842,8 @@ public final class StreamlinedChannelSwitcher {
                 return;
             }
             if (error == null && Boolean.TRUE.equals(value)) {
+                ChannelDebugLog.log("Switcher", "validateAndSaveCredentials succeeded; pending="
+                        + ChannelIsolationManager.hasPendingChannelSwitch());
                 // Persist updated active selection in cache so next open highlights this channel immediately.
                 updateCachedSelection(creds.ownerKey, displayedItems, targetDataSyncId, creds.dataSyncId);
                 suppressReopenAccountMenu = true;
@@ -737,16 +857,16 @@ public final class StreamlinedChannelSwitcher {
             }
 
             Log.w(TAG, "Streamlined channel switch failed (value=" + value + ")", error);
+            ChannelDebugLog.log("Switcher", "validateAndSaveCredentials failed (value=" + value + ")", error);
             if (error != null && isTransientNetworkError(error)) {
                 setSwitchingState(false, null);
                 Toast.makeText(activity, "Couldn't switch channel. Check your connection.", Toast.LENGTH_SHORT).show();
                 return;
             }
 
-            // Auth/session rejection: automatically fall back to Meld's original WebView switcher.
-            suppressReopenAccountMenu = true;
-            safeDismissDialog();
-            fallbackToWebSwitcher(navigator, screen);
+            String reason = "validateAndSaveCredentials returned " + value
+                    + (error != null ? (" (" + error.getClass().getSimpleName() + ": " + error.getMessage() + ")") : "");
+            handleFallbackOrDebug(reason);
         }
 
         private void setSwitchingState(boolean inProgress, RowBinding activeRow) {
@@ -772,6 +892,7 @@ public final class StreamlinedChannelSwitcher {
         }
 
         void fetchLiveChannels() {
+            ChannelDebugLog.log("Switcher", "Starting AuthManager.fetchAccounts...");
             NETWORK_EXECUTOR.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -786,6 +907,13 @@ public final class StreamlinedChannelSwitcher {
                                     final List<ChannelItem> fetched = (error == null)
                                             ? parseAccountsList(value, creds.dataSyncId)
                                             : null;
+                                    if (error != null) {
+                                        ChannelDebugLog.log("Switcher", "fetchAccounts failed", error);
+                                    } else {
+                                        ChannelDebugLog.log("Switcher", "fetchAccounts returned "
+                                                + (fetched != null ? fetched.size() : -1) + " accounts (rawType="
+                                                + (value != null ? value.getClass().getSimpleName() : "null") + ")");
+                                    }
                                     if (fetched != null && fetched.size() >= 2) {
                                         saveCachedChannels(creds.ownerKey, fetched);
                                     }
@@ -811,14 +939,39 @@ public final class StreamlinedChannelSwitcher {
                 return;
             }
             if (hasRenderedList) {
-                // Keep cached channels displayed quietly if a silent background refresh fails or is offline.
+                ChannelDebugLog.log("Switcher", "Keeping cached channel list after live refresh returned "
+                        + (fetched != null ? fetched.size() : "error"));
                 return;
             }
-            // No cached channels and live discovery returned < 2 accounts or failed: fall back to WebView.
-            Log.w(TAG, "Live channel fetch unavailable with empty cache; falling back to WebView", error);
+            String reason;
+            if (error != null) {
+                reason = "fetchAccounts failed: " + error.getClass().getSimpleName()
+                        + (error.getMessage() != null ? (": " + error.getMessage()) : "");
+            } else {
+                reason = "fetchAccounts returned " + (fetched != null ? fetched.size() : 0) + " accounts (need >= 2)";
+            }
+            handleFallbackOrDebug(reason);
+        }
+
+        private void handleFallbackOrDebug(final String reason) {
             suppressReopenAccountMenu = true;
             safeDismissDialog();
-            fallbackToWebSwitcher(navigator, screen);
+            if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("Switcher", "Debug mode holding fallback: " + reason);
+                ChannelDebugLog.showDebugDialog(
+                        activity,
+                        "Channel Switcher Debug (Fallback Triggered)",
+                        reason,
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                fallbackToWebSwitcher(navigator, screen, reason);
+                            }
+                        }
+                );
+            } else {
+                fallbackToWebSwitcher(navigator, screen, reason);
+            }
         }
 
         private void safeDismissDialog() {
@@ -849,6 +1002,47 @@ public final class StreamlinedChannelSwitcher {
     // InnerTube AuthManager reflection calls
     // -------------------------------------------------------------------------
 
+    /**
+     * Instantiates {@code AuthManager} resiliently even when R8 removes {@code AuthManager.<init>()}
+     * and inlines allocations to {@code Object.<init>()} in release builds.
+     */
+    private static Object createAuthManagerInstance(Class<?> authClass) throws Exception {
+        // 1. Standard no-arg constructor (present in debug builds and restored by ChannelIsolationPatch).
+        try {
+            Constructor<?> ctor = authClass.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            Object instance = ctor.newInstance();
+            if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("AuthManager", "Created via <init>()");
+            }
+            return instance;
+        } catch (NoSuchMethodException ignored) {
+        }
+
+        // 2. Fallback via sun.misc.Unsafe.allocateInstance for zero-field R8-stripped classes.
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafeField = null;
+        try {
+            theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
+        } catch (NoSuchFieldException ignored) {
+            for (Field f : unsafeClass.getDeclaredFields()) {
+                if (f.getType() == unsafeClass) {
+                    theUnsafeField = f;
+                    break;
+                }
+            }
+        }
+        if (theUnsafeField == null) {
+            throw new IllegalStateException("Unable to instantiate AuthManager: no <init>() and no Unsafe.theUnsafe");
+        }
+        theUnsafeField.setAccessible(true);
+        Object unsafe = theUnsafeField.get(null);
+        Method allocate = unsafeClass.getMethod("allocateInstance", Class.class);
+        Object instance = allocate.invoke(unsafe, authClass);
+        ChannelDebugLog.log("AuthManager", "Created via Unsafe.allocateInstance()");
+        return instance;
+    }
+
     private static void invokeFetchAccounts(
             String cookie,
             String visitorData,
@@ -858,9 +1052,7 @@ public final class StreamlinedChannelSwitcher {
     ) {
         try {
             Class<?> authClass = Class.forName("com.metrolist.shared.auth.AuthManager");
-            Constructor<?> ctor = authClass.getDeclaredConstructor();
-            ctor.setAccessible(true);
-            Object authManager = ctor.newInstance();
+            Object authManager = createAuthManagerInstance(authClass);
             Method fetchMethod = findAuthSuspendMethod(authClass, "fetchAccounts");
             if (fetchMethod == null) {
                 callback.onComplete(null, new NoSuchMethodException("AuthManager.fetchAccounts not found"));
@@ -886,9 +1078,7 @@ public final class StreamlinedChannelSwitcher {
     ) {
         try {
             Class<?> authClass = Class.forName("com.metrolist.shared.auth.AuthManager");
-            Constructor<?> ctor = authClass.getDeclaredConstructor();
-            ctor.setAccessible(true);
-            Object authManager = ctor.newInstance();
+            Object authManager = createAuthManagerInstance(authClass);
             Method validateMethod = findAuthSuspendMethod(authClass, "validateAndSaveCredentials");
             if (validateMethod == null) {
                 callback.onComplete(null, new NoSuchMethodException("AuthManager.validateAndSaveCredentials not found"));
@@ -1017,19 +1207,52 @@ public final class StreamlinedChannelSwitcher {
                 }
             }
 
-            if (expired) {
-                return SpotifyPairStatus.expired(displayName);
+            boolean hasSession = hasValidSpotifySession(sessionRaw) || !isBlank(legacySpDc);
+            if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("SpotifyPair", "ch=" + ChannelDebugLog.maskChannel(channelKey)
+                        + " acctKey=" + accountKey
+                        + " hasSession=" + hasSession
+                        + " expired=" + expired
+                        + " name=" + (displayName != null ? displayName : "null"));
             }
 
-            boolean hasSession = !isBlank(sessionRaw) || !isBlank(legacySpDc);
             if (hasSession) {
                 return SpotifyPairStatus.connected(displayName);
+            }
+            if (expired) {
+                return SpotifyPairStatus.expired(displayName);
             }
             return SpotifyPairStatus.disconnected();
         } catch (Throwable t) {
             Log.w(TAG, "Unable to read paired Spotify status for channel", t);
+            ChannelDebugLog.log("SpotifyPair", "Failed reading Spotify pairing for "
+                    + ChannelDebugLog.maskChannel(channelKey), t);
             return SpotifyPairStatus.disconnected();
         }
+    }
+
+    /**
+     * Mirrors Meld's {@code SpotifySessionOwner.spDc(session)}: returns {@code true} when
+     * {@code spotifySession} contains a non-blank {@code cookies.sp_dc} value.
+     */
+    private static boolean hasValidSpotifySession(String sessionRaw) {
+        if (isBlank(sessionRaw)) {
+            return false;
+        }
+        String trimmed = sessionRaw.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject obj = new JSONObject(trimmed);
+                JSONObject cookies = obj.optJSONObject("cookies");
+                if (cookies != null) {
+                    return !isBlank(cookies.optString("sp_dc", ""));
+                }
+                return !isBlank(obj.optString("sp_dc", ""));
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static List<ChannelItem> parseAccountsList(Object listObj, String currentDataSyncId) {
@@ -1357,7 +1580,9 @@ public final class StreamlinedChannelSwitcher {
             String[] parts = cookie.split(";");
             for (String part : parts) {
                 String trimmed = part.trim();
-                if (trimmed.startsWith("SAPISID=") || trimmed.startsWith("__Secure-3PAPISID=")) {
+                if (trimmed.startsWith("SAPISID=")
+                        || trimmed.startsWith("__Secure-3PAPISID=")
+                        || trimmed.startsWith("__Secure-1PAPISID=")) {
                     token = trimmed;
                     break;
                 }
@@ -1403,9 +1628,20 @@ public final class StreamlinedChannelSwitcher {
             this.ownerKey = extractSapisidOrCookieHash(cookie, authUser);
         }
 
+        boolean hasSapisid() {
+            return cookie != null && cookie.contains("SAPISID=");
+        }
+
+        boolean has3Papisid() {
+            return cookie != null && cookie.contains("__Secure-3PAPISID=");
+        }
+
+        boolean has1Papisid() {
+            return cookie != null && cookie.contains("__Secure-1PAPISID=");
+        }
+
         boolean isSignedIn() {
-            return !isBlank(cookie)
-                    && (cookie.contains("SAPISID=") || cookie.contains("__Secure-3PAPISID="));
+            return !isBlank(cookie) && (hasSapisid() || has3Papisid() || has1Papisid());
         }
     }
 

@@ -1,6 +1,7 @@
 package com.meld.patches.channelisolation
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.patch.booleanOption
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import com.android.tools.smali.dexlib2.AccessFlags
@@ -10,6 +11,8 @@ import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.meld.patches.shared.Constants.COMPATIBILITY_MELD
 import com.meld.patches.shared.Constants.COMPATIBILITY_METROLIST
 
@@ -18,6 +21,7 @@ private const val SETTINGS_ROUTER_CLASS = "Lcom/meld/extension/channelisolation/
 private const val DOWNLOAD_SYNC_CLASS = "Lcom/meld/extension/channelisolation/DownloadMetadataSync;"
 private const val SWITCH_COORDINATOR_CLASS = "Lcom/meld/extension/channelisolation/ChannelSwitchCoordinator;"
 private const val STREAMLINED_SWITCHER_CLASS = "Lcom/meld/extension/channelisolation/StreamlinedChannelSwitcher;"
+private const val DEBUG_LOG_CLASS = "Lcom/meld/extension/channelisolation/ChannelDebugLog;"
 
 @Suppress("unused")
 val channelIsolationPatch = patch(
@@ -32,14 +36,61 @@ val channelIsolationPatch = patch(
 
     extendWith("extensions/extension.mpe")
 
+    val debugMode by booleanOption(
+        key = "debugMode",
+        default = false,
+        title = "Debug mode",
+        description = "Enables verbose channel-switcher diagnostics (with secrets masked), adds a Debug Log viewer button, and displays errors instead of silently falling back to the WebView switcher.",
+    )
+
     execute {
         // 1. Initialize channel isolation state early in Application.onCreate() before Settings/Koin init.
+        val debugInit = if (debugMode == true) {
+            "invoke-static {}, $DEBUG_LOG_CLASS->enable()V\n"
+        } else {
+            ""
+        }
         AppOnCreateFingerprint.method.addInstructions(
             0,
             """
                 invoke-static {p0}, $MANAGER_CLASS->init(Landroid/content/Context;)V
+                $debugInit
             """,
         )
+
+        // Ensure AuthManager has a callable no-arg constructor even when R8 inlines AuthManager.<init>()
+        // into Object.<init>() in release APKs so StreamlinedChannelSwitcher can invoke fetchAccounts
+        // and validateAndSaveCredentials cleanly.
+        AuthManagerSyncToInnerTubeFingerprint.classDef.let { authClass ->
+            val hasNoArgCtor = authClass.methods.any { it.name == "<init>" && it.parameterTypes.isEmpty() }
+            if (!hasNoArgCtor) {
+                val ctor = MutableMethod(
+                    ImmutableMethod(
+                        "Lcom/metrolist/shared/auth/AuthManager;",
+                        "<init>",
+                        emptyList(),
+                        "V",
+                        AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+                        null,
+                        null,
+                        ImmutableMethodImplementation(
+                            1,
+                            emptyList(),
+                            null,
+                            null,
+                        ),
+                    ),
+                )
+                ctor.addInstructions(
+                    0,
+                    """
+                        invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                        return-void
+                    """,
+                )
+                authClass.methods.add(ctor)
+            }
+        }
 
         // 2. Partition Room MusicDatabase (song.db) and Meld's Spotify database (meld.db) per active
         //    channel, keeping existing song.db and meld.db bound to the primary channel.

@@ -4,7 +4,12 @@ Morphe patches for [Meld](https://github.com/FrancescoGrazioso/Meld) and upstrea
 
 ## About
 
-Per-YouTube-channel local data isolation for listening history, search history, local playlists, favorites, and playback queue while preserving global shared access for downloads, audio cache, and general app settings.
+Per-YouTube-channel local data isolation for **Meld** and upstream **Metrolist**:
+
+- **Isolated per YouTube channel:** local listening history, search history, local playlists, favorites/liked items, active playback queue, and paired Spotify account (Meld).
+- **Shared globally across channels:** downloaded songs, audio cache, and general app settings.
+- **Streamlined channel switcher:** native Material 3 channel selector directly from the in-app Account Menu with paired Spotify status and instant profile switching.
+- **Optional diagnostics:** includes a `debugMode` patch option for in-app diagnostic logs.
 
 ### How to use these patches
 

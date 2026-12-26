@@ -51,7 +51,9 @@ import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -65,25 +67,27 @@ import java.util.concurrent.Executors;
 public final class StreamlinedChannelSwitcher {
     private static final String TAG = "MeldChannelSwitcher";
     private static final String SWITCH_CHANNEL_SCREEN = "com.metrolist.shared.ui.navigation.Screen$SwitchChannel";
+    private static final int CACHE_SCHEMA_VERSION = 2;
 
-    // Dark Material 3 surface palette matching Meld / Metrolist dialogs.
-    private static final int COLOR_DIALOG_BG = 0xFF1C2028;
-    private static final int COLOR_DIALOG_STROKE = 0xFF2B313D;
-    private static final int COLOR_CARD_BG = 0xFF252A34;
-    private static final int COLOR_CARD_ACTIVE_BG = 0xFF24436D;
-    private static final int COLOR_CARD_ACTIVE_STROKE = 0xFF4F83CC;
-    private static final int COLOR_RIPPLE = 0x33A8C7FA;
-    private static final int COLOR_TITLE = 0xFFEEF1F6;
-    private static final int COLOR_SUBTITLE = 0xFF9AA3B2;
-    private static final int COLOR_ACTIVE_SUBTITLE = 0xFFC8D6EA;
+    // Dark Material 3 palette matching Meld's original "Choose a YouTube channel" AlertDialog.
+    private static final int COLOR_DIALOG_BG = 0xFF1D222B;
+    private static final int COLOR_CARD_BG = 0xFF232934;
+    private static final int COLOR_CARD_ACTIVE_BG = 0xFF2B6EC2;
+    private static final int COLOR_RIPPLE = 0x33D3E4FF;
+    private static final int COLOR_TITLE = 0xFFE8ECF2;
+    private static final int COLOR_BODY = 0xFFC2C8D2;
+    private static final int COLOR_ACTIVE_TEXT = 0xFFFFFFFF;
+    private static final int COLOR_ACTIVE_SUBTEXT = 0xFFDCEAFF;
+    private static final int COLOR_SUBTEXT = 0xFFB8C0CC;
     private static final int COLOR_ACCENT = 0xFFA8C7FA;
     private static final int COLOR_DEBUG_PILL_BG = 0xFF2B3445;
-    private static final int COLOR_RADIO_UNSELECTED = 0xFF7D8798;
+    private static final int COLOR_RADIO_ACTIVE = 0xFFDCEAFF;
+    private static final int COLOR_RADIO_UNSELECTED = 0xFFD0D5DD;
     private static final int COLOR_SPOTIFY_CONNECTED = 0xFF1ED760;
-    private static final int COLOR_SPOTIFY_CONNECTED_ACTIVE = 0xFF69F0AE;
+    private static final int COLOR_SPOTIFY_CONNECTED_ACTIVE = 0xFFB9F6CA;
     private static final int COLOR_SPOTIFY_EXPIRED = 0xFFF2B8B5;
-    private static final int COLOR_SPOTIFY_DISCONNECTED = 0xFF8E97A6;
-    private static final int COLOR_SPOTIFY_DISCONNECTED_ACTIVE = 0xFFB0C4DE;
+    private static final int COLOR_SPOTIFY_DISCONNECTED = 0xFF9AA3B2;
+    private static final int COLOR_SPOTIFY_DISCONNECTED_ACTIVE = 0xFFC9DDF8;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService NETWORK_EXECUTOR = Executors.newFixedThreadPool(2);
@@ -300,11 +304,12 @@ public final class StreamlinedChannelSwitcher {
             window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             WindowManager.LayoutParams lp = window.getAttributes();
             DisplayMetrics dm = activity.getResources().getDisplayMetrics();
-            int maxDialogWidth = dp(activity, 420);
-            int targetWidth = Math.min(dm.widthPixels - dp(activity, 40), maxDialogWidth);
+            // Match Material 3 AlertDialog proportions (280dp..340dp wide with comfortable side margins).
+            int maxDialogWidth = dp(activity, 340);
+            int targetWidth = Math.min(dm.widthPixels - dp(activity, 56), maxDialogWidth);
             lp.width = Math.max(targetWidth, dp(activity, 280));
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
-            lp.dimAmount = 0.62f;
+            lp.dimAmount = 0.60f;
             window.setAttributes(lp);
         }
 
@@ -317,7 +322,7 @@ public final class StreamlinedChannelSwitcher {
 
         activeDialogRef = new WeakReference<>(dialog);
 
-        // Immediately display cached channels if available for the same Google account.
+        // Immediately display valid cached channels if available for the same Google account.
         List<ChannelItem> cached = loadCachedChannels(creds.ownerKey);
         if (cached != null && !cached.isEmpty()) {
             ChannelDebugLog.log("Switcher", "Showing " + cached.size() + " cached channels immediately");
@@ -338,7 +343,7 @@ public final class StreamlinedChannelSwitcher {
         }
 
         // Always refresh the channel list silently from InnerTube in the background.
-        session.fetchLiveChannels();
+        session.fetchLiveChannels(cached);
     }
 
     private static void dismissActiveDialogQuietly() {
@@ -486,24 +491,24 @@ public final class StreamlinedChannelSwitcher {
         View buildContentView() {
             LinearLayout root = new LinearLayout(activity);
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(dp(activity, 22), dp(activity, 22), dp(activity, 22), dp(activity, 20));
+            root.setPadding(dp(activity, 24), dp(activity, 24), dp(activity, 24), dp(activity, 22));
 
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(COLOR_DIALOG_BG);
             bg.setCornerRadius(dp(activity, 28));
-            bg.setStroke(dp(activity, 1), COLOR_DIALOG_STROKE);
             root.setBackground(bg);
 
-            // Header row: title + optional Debug pill (visible when Debug mode option is enabled)
+            // Header row: Material 3 headlineSmall title + optional Debug pill (only when Debug mode is on)
             LinearLayout headerRow = new LinearLayout(activity);
             headerRow.setOrientation(LinearLayout.HORIZONTAL);
-            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+            headerRow.setGravity(Gravity.TOP);
 
             TextView title = new TextView(activity);
             title.setText("Choose a YouTube channel");
             title.setTextColor(COLOR_TITLE);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-            title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
+            title.setLineSpacing(dp(activity, 2), 1f);
+            title.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
             // Long-pressing the title always opens the Debug Log Viewer, even when Debug mode is off.
             title.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override
@@ -553,6 +558,7 @@ public final class StreamlinedChannelSwitcher {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                 );
                 pillLp.leftMargin = dp(activity, 8);
+                pillLp.topMargin = dp(activity, 4);
                 headerRow.addView(debugPill, pillLp);
             }
 
@@ -562,16 +568,15 @@ public final class StreamlinedChannelSwitcher {
             ));
 
             TextView subtitle = new TextView(activity);
-            subtitle.setText(showSpotifyPairing
-                    ? "Tap a channel to switch your library, queue, and paired Spotify account."
-                    : "Tap a channel to switch your library and playback queue.");
-            subtitle.setTextColor(COLOR_SUBTITLE);
-            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            subtitle.setText("This Google account has multiple channels. Pick the one you want to use.");
+            subtitle.setTextColor(COLOR_BODY);
+            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            subtitle.setLineSpacing(dp(activity, 2), 1f);
             LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
             );
-            subLp.topMargin = dp(activity, 6);
+            subLp.topMargin = dp(activity, 14);
             subLp.bottomMargin = dp(activity, 16);
             root.addView(subtitle, subLp);
 
@@ -592,16 +597,16 @@ public final class StreamlinedChannelSwitcher {
             LinearLayout box = new LinearLayout(activity);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setGravity(Gravity.CENTER);
-            box.setPadding(0, dp(activity, 28), 0, dp(activity, 28));
+            box.setPadding(0, dp(activity, 24), 0, dp(activity, 24));
 
             ProgressBar spinner = new ProgressBar(activity);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(COLOR_ACCENT));
-            int size = dp(activity, 34);
+            int size = dp(activity, 32);
             box.addView(spinner, new LinearLayout.LayoutParams(size, size));
 
             TextView label = new TextView(activity);
             label.setText("Loading channels\u2026");
-            label.setTextColor(COLOR_SUBTITLE);
+            label.setTextColor(COLOR_BODY);
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -622,7 +627,10 @@ public final class StreamlinedChannelSwitcher {
             rowBindings.clear();
             hasRenderedList = true;
 
-            int maxListHeight = (int) (activity.getResources().getDisplayMetrics().heightPixels * 0.56f);
+            int maxListHeight = Math.min(
+                    dp(activity, 400),
+                    (int) (activity.getResources().getDisplayMetrics().heightPixels * 0.55f)
+            );
             ScrollView scrollView = new MaxHeightScrollView(activity, maxListHeight);
             scrollView.setVerticalScrollBarEnabled(false);
             scrollView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
@@ -651,7 +659,7 @@ public final class StreamlinedChannelSwitcher {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                 );
                 if (i > 0) {
-                    rowLp.topMargin = dp(activity, 10);
+                    rowLp.topMargin = dp(activity, 8);
                 }
                 listContainer.addView(binding.card, rowLp);
             }
@@ -665,7 +673,7 @@ public final class StreamlinedChannelSwitcher {
         private int resolveActiveIndex(List<ChannelItem> items, String currentChannelKey) {
             if (currentChannelKey != null) {
                 for (int i = 0; i < items.size(); i++) {
-                    String selId = items.get(i).resolveSelectionDataSyncId(creds.dataSyncId);
+                    String selId = items.get(i).selectionDataSyncId();
                     String key = ChannelIsolationManager.normalizeChannelId(selId, creds.authUser);
                     if (currentChannelKey.equals(key)) {
                         return i;
@@ -684,12 +692,12 @@ public final class StreamlinedChannelSwitcher {
             LinearLayout card = new LinearLayout(activity);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12));
+            card.setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 12));
             card.setClickable(true);
             card.setFocusable(true);
             card.setBackground(createCardBackground(activity, isActive));
 
-            // Circular channel avatar
+            // 40dp circular channel avatar (matching AccountPicker.kt)
             final ImageView avatarView = new ImageView(activity);
             avatarView.setScaleType(ImageView.ScaleType.CENTER_CROP);
             avatarView.setOutlineProvider(new ViewOutlineProvider() {
@@ -699,12 +707,12 @@ public final class StreamlinedChannelSwitcher {
                 }
             });
             avatarView.setClipToOutline(true);
-            int avatarSize = dp(activity, 42);
+            int avatarSize = dp(activity, 40);
             LinearLayout.LayoutParams avatarLp = new LinearLayout.LayoutParams(avatarSize, avatarSize);
             card.addView(avatarView, avatarLp);
             bindAvatar(avatarView, item.displayName(), item.thumbnailUrl, avatarSize);
 
-            // Text column
+            // Text column matching AccountPicker.kt (Name, @handle, byline, plus paired Spotify status)
             LinearLayout textCol = new LinearLayout(activity);
             textCol.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams textColLp = new LinearLayout.LayoutParams(
@@ -718,50 +726,56 @@ public final class StreamlinedChannelSwitcher {
 
             TextView nameView = new TextView(activity);
             nameView.setText(item.displayName());
-            nameView.setTextColor(COLOR_TITLE);
-            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-            nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            nameView.setTextColor(isActive ? COLOR_ACTIVE_TEXT : COLOR_TITLE);
+            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            nameView.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
             nameView.setSingleLine(true);
             nameView.setEllipsize(TextUtils.TruncateAt.END);
             textCol.addView(nameView);
 
-            String metaText = formatChannelMeta(item);
-            if (metaText != null) {
-                TextView metaView = new TextView(activity);
-                metaView.setText(metaText);
-                metaView.setTextColor(isActive ? COLOR_ACTIVE_SUBTITLE : COLOR_SUBTITLE);
-                metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                metaView.setSingleLine(true);
-                metaView.setEllipsize(TextUtils.TruncateAt.END);
-                LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                );
-                metaLp.topMargin = dp(activity, 1);
-                textCol.addView(metaView, metaLp);
+            String handle = trimToNull(item.channelHandle);
+            if (handle != null) {
+                TextView handleView = new TextView(activity);
+                handleView.setText(handle);
+                handleView.setTextColor(isActive ? COLOR_ACTIVE_SUBTEXT : COLOR_SUBTEXT);
+                handleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                handleView.setSingleLine(true);
+                handleView.setEllipsize(TextUtils.TruncateAt.END);
+                textCol.addView(handleView);
+            }
+
+            String byline = trimToNull(item.byline);
+            if (byline != null && !byline.equalsIgnoreCase(handle)) {
+                TextView bylineView = new TextView(activity);
+                bylineView.setText(byline);
+                bylineView.setTextColor(isActive ? COLOR_ACTIVE_SUBTEXT : COLOR_SUBTEXT);
+                bylineView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                bylineView.setSingleLine(true);
+                bylineView.setEllipsize(TextUtils.TruncateAt.END);
+                textCol.addView(bylineView);
             }
 
             if (showSpotifyPairing) {
-                String selId = item.resolveSelectionDataSyncId(creds.dataSyncId);
+                String selId = item.selectionDataSyncId();
                 String channelKey = ChannelIsolationManager.normalizeChannelId(selId, creds.authUser);
                 SpotifyPairStatus spotify = readPairedSpotifyStatus(channelKey);
                 if (spotify != null) {
                     TextView spotifyView = new TextView(activity);
                     spotifyView.setText(spotify.label);
                     spotifyView.setTextColor(spotify.colorFor(isActive));
-                    spotifyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                    spotifyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
                     spotifyView.setSingleLine(true);
                     spotifyView.setEllipsize(TextUtils.TruncateAt.END);
                     LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
                     );
-                    spLp.topMargin = dp(activity, 3);
+                    spLp.topMargin = dp(activity, 2);
                     textCol.addView(spotifyView, spLp);
                 }
             }
 
-            // Right trailing indicator: radio circle normally, replaced with spinner while switching
+            // Right trailing indicator: Material 3 radio circle normally, replaced with spinner while switching
             FrameLayout indicatorHost = new FrameLayout(activity);
             int indicatorSize = dp(activity, 22);
             LinearLayout.LayoutParams indLp = new LinearLayout.LayoutParams(indicatorSize, indicatorSize);
@@ -774,7 +788,7 @@ public final class StreamlinedChannelSwitcher {
             ));
 
             ProgressBar rowSpinner = new ProgressBar(activity);
-            rowSpinner.setIndeterminateTintList(ColorStateList.valueOf(COLOR_ACCENT));
+            rowSpinner.setIndeterminateTintList(ColorStateList.valueOf(isActive ? COLOR_ACTIVE_TEXT : COLOR_ACCENT));
             rowSpinner.setVisibility(View.GONE);
             indicatorHost.addView(rowSpinner, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -801,10 +815,9 @@ public final class StreamlinedChannelSwitcher {
                 return;
             }
 
-            final String targetDataSyncId = item.resolveSelectionDataSyncId(creds.dataSyncId);
+            final String targetDataSyncId = item.selectionDataSyncId();
             ChannelDebugLog.log("Switcher", "Tapped channel \"" + item.displayName()
                     + "\" target=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(targetDataSyncId, creds.authUser))
-                    + " rawHasSep=" + (item.dataSyncId != null && item.dataSyncId.contains("||"))
                     + " hasPageId=" + !isBlank(item.pageId)
                     + " hasSigninUrl=" + !isBlank(item.signinUrl));
 
@@ -847,7 +860,7 @@ public final class StreamlinedChannelSwitcher {
                 ChannelDebugLog.log("Switcher", "validateAndSaveCredentials succeeded; pending="
                         + ChannelIsolationManager.hasPendingChannelSwitch());
                 // Persist updated active selection in cache so next open highlights this channel immediately.
-                updateCachedSelection(creds.ownerKey, displayedItems, targetDataSyncId, creds.dataSyncId);
+                updateCachedSelection(creds.ownerKey, displayedItems, targetDataSyncId);
                 suppressReopenAccountMenu = true;
                 safeDismissDialog();
                 if (ChannelIsolationManager.hasPendingChannelSwitch()) {
@@ -893,7 +906,7 @@ public final class StreamlinedChannelSwitcher {
             }
         }
 
-        void fetchLiveChannels() {
+        void fetchLiveChannels(final List<ChannelItem> existingCache) {
             ChannelDebugLog.log("Switcher", "Starting AuthManager.fetchAccounts...");
             NETWORK_EXECUTOR.execute(new Runnable() {
                 @Override
@@ -907,7 +920,7 @@ public final class StreamlinedChannelSwitcher {
                                 @Override
                                 public void onComplete(final Object value, final Throwable error) {
                                     final List<ChannelItem> fetched = (error == null)
-                                            ? parseAccountsList(value, creds.dataSyncId)
+                                            ? parseAndResolveAccountsList(value, creds, existingCache)
                                             : null;
                                     if (error != null) {
                                         ChannelDebugLog.log("Switcher", "fetchAccounts failed", error);
@@ -1009,7 +1022,6 @@ public final class StreamlinedChannelSwitcher {
      * and inlines allocations to {@code Object.<init>()} in release builds.
      */
     private static Object createAuthManagerInstance(Class<?> authClass) throws Exception {
-        // 1. Standard no-arg constructor (present in debug builds and restored by ChannelIsolationPatch).
         try {
             Constructor<?> ctor = authClass.getDeclaredConstructor();
             ctor.setAccessible(true);
@@ -1021,7 +1033,6 @@ public final class StreamlinedChannelSwitcher {
         } catch (NoSuchMethodException ignored) {
         }
 
-        // 2. Fallback via sun.misc.Unsafe.allocateInstance for zero-field R8-stripped classes.
         Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
         Field theUnsafeField = null;
         try {
@@ -1116,7 +1127,7 @@ public final class StreamlinedChannelSwitcher {
     }
 
     // -------------------------------------------------------------------------
-    // Credentials, paired Spotify metadata, and channel list caching
+    // Credentials, paired Spotify metadata, and channel identity resolution
     // -------------------------------------------------------------------------
 
     private static SessionCredentials readCurrentCredentials() {
@@ -1257,14 +1268,36 @@ public final class StreamlinedChannelSwitcher {
         return true;
     }
 
-    private static List<ChannelItem> parseAccountsList(Object listObj, String currentDataSyncId) {
+    /**
+     * Parses {@code List<AccountsListResponse.Account>} and deterministically resolves every
+     * channel's canonical {@code dataSyncId} without clobbering the personal channel with a
+     * currently active brand channel's {@code dataSyncId}.
+     *
+     * <p>Note: YouTube's {@code accounts_list} (WEB) always marks the personal Google account as
+     * {@code isSelected=true} and often omits its {@code dataSyncId}, while sibling brand channels
+     * carry {@code "<pageId>||<personalUserId>"}. Extracting {@code <personalUserId>} from sibling
+     * rows (and falling back to persisted primary/cached IDs or an unclaimed current ID) guarantees
+     * distinct, stable IDs regardless of which channel is currently active.</p>
+     */
+    private static List<ChannelItem> parseAndResolveAccountsList(
+            Object listObj,
+            SessionCredentials creds,
+            List<ChannelItem> existingCache
+    ) {
         if (!(listObj instanceof List)) {
             return null;
         }
         List<?> rawList = (List<?>) listObj;
-        List<ChannelItem> result = new ArrayList<>(rawList.size());
-        String sanitizedCurrent = ChannelIsolationManager.sanitizeDataSyncId(currentDataSyncId);
-        for (Object account : rawList) {
+        int count = rawList.size();
+        List<ChannelItem> rawItems = new ArrayList<>(count);
+        String[] resolvedIds = new String[count];
+        Set<String> claimedIds = new HashSet<>();
+        String inferredPersonalUserId = null;
+
+        // Pass 1: Read raw account fields, claim every row's explicit dataSyncId/pageId, and
+        // extract the personal account userId from any sibling "<pageId>||<userId>" token.
+        for (int i = 0; i < count; i++) {
+            Object account = rawList.get(i);
             if (account == null) {
                 continue;
             }
@@ -1272,25 +1305,140 @@ public final class StreamlinedChannelSwitcher {
             String channelHandle = readStringField(account, "channelHandle");
             String byline = readStringField(account, "byline");
             String thumbnailUrl = readStringField(account, "thumbnailUrl");
-            String dataSyncId = readStringField(account, "dataSyncId");
+            String rawDataSyncId = readStringField(account, "dataSyncId");
             String pageId = readStringField(account, "pageId");
             String signinUrl = readStringField(account, "signinUrl");
             boolean isSelected = readBooleanField(account, "isSelected");
-            if (isSelected && isBlank(ChannelIsolationManager.sanitizeDataSyncId(dataSyncId)) && sanitizedCurrent != null) {
-                dataSyncId = sanitizedCurrent;
+
+            if (rawDataSyncId != null) {
+                int sep = rawDataSyncId.indexOf("||");
+                if (sep >= 0 && inferredPersonalUserId == null) {
+                    String after = trimToNull(rawDataSyncId.substring(sep + 2));
+                    if (after != null) {
+                        inferredPersonalUserId = after;
+                    }
+                }
             }
-            result.add(new ChannelItem(
+
+            String explicitId = ChannelIsolationManager.sanitizeDataSyncId(rawDataSyncId);
+            if (explicitId == null) {
+                explicitId = trimToNull(pageId);
+            }
+            int idx = rawItems.size();
+            rawItems.add(new ChannelItem(
                     name,
                     channelHandle,
                     byline,
                     thumbnailUrl,
-                    dataSyncId,
+                    explicitId,
                     pageId,
                     signinUrl,
                     isSelected
             ));
+            if (explicitId != null) {
+                resolvedIds[idx] = explicitId;
+                claimedIds.add(explicitId);
+            }
         }
-        return result;
+
+        // Pass 2: Resolve any account (typically the personal channel) whose dataSyncId & pageId
+        // were omitted by YouTube's accounts_list endpoint.
+        String primaryDataSyncId = extractDataSyncIdForAuthUser(
+                ChannelIsolationManager.getPrimaryChannelId(),
+                creds.authUser
+        );
+        String currentDataSyncId = ChannelIsolationManager.sanitizeDataSyncId(creds.dataSyncId);
+
+        List<ChannelItem> resolvedItems = new ArrayList<>(rawItems.size());
+        for (int i = 0; i < rawItems.size(); i++) {
+            ChannelItem raw = rawItems.get(i);
+            String resolved = resolvedIds[i];
+            String source = (resolved != null) ? "explicit" : "unresolved";
+
+            if (resolved == null && inferredPersonalUserId != null && !claimedIds.contains(inferredPersonalUserId)) {
+                resolved = inferredPersonalUserId;
+                source = "sibling-userId";
+            }
+            if (resolved == null && primaryDataSyncId != null && !claimedIds.contains(primaryDataSyncId)) {
+                resolved = primaryDataSyncId;
+                source = "primary";
+            }
+            if (resolved == null && existingCache != null) {
+                String cachedId = findUnclaimedCachedId(existingCache, raw, claimedIds);
+                if (cachedId != null) {
+                    resolved = cachedId;
+                    source = "cache";
+                }
+            }
+            if (resolved == null && currentDataSyncId != null && !claimedIds.contains(currentDataSyncId)) {
+                resolved = currentDataSyncId;
+                source = "current-unclaimed";
+            }
+
+            if (resolved != null) {
+                claimedIds.add(resolved);
+            }
+
+            boolean isCurrentActive = currentDataSyncId != null && currentDataSyncId.equals(resolved);
+            if (ChannelDebugLog.isEnabled()) {
+                ChannelDebugLog.log("Accounts", "[" + i + "] \"" + raw.displayName()
+                        + "\" resolved=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(resolved, creds.authUser))
+                        + " src=" + source
+                        + " apiSel=" + raw.isSelected
+                        + " active=" + isCurrentActive);
+            }
+
+            resolvedItems.add(new ChannelItem(
+                    raw.name,
+                    raw.channelHandle,
+                    raw.byline,
+                    raw.thumbnailUrl,
+                    resolved,
+                    raw.pageId,
+                    raw.signinUrl,
+                    isCurrentActive
+            ));
+        }
+
+        return resolvedItems;
+    }
+
+    private static String extractDataSyncIdForAuthUser(String canonicalChannelKey, String expectedAuthUser) {
+        if (isBlank(canonicalChannelKey)) {
+            return null;
+        }
+        int sep = canonicalChannelKey.lastIndexOf('|');
+        if (sep <= 0) {
+            return ChannelIsolationManager.sanitizeDataSyncId(canonicalChannelKey);
+        }
+        String keyUser = canonicalChannelKey.substring(sep + 1).trim();
+        String expectedUser = isBlank(expectedAuthUser) ? "0" : expectedAuthUser.trim();
+        if (!expectedUser.equals(keyUser)) {
+            return null;
+        }
+        return ChannelIsolationManager.sanitizeDataSyncId(canonicalChannelKey.substring(0, sep));
+    }
+
+    private static String findUnclaimedCachedId(
+            List<ChannelItem> cache,
+            ChannelItem target,
+            Set<String> claimedIds
+    ) {
+        String targetHandle = trimToNull(target.channelHandle);
+        String targetName = trimToNull(target.name);
+        for (ChannelItem item : cache) {
+            String candidateId = item.selectionDataSyncId();
+            if (candidateId == null || claimedIds.contains(candidateId)) {
+                continue;
+            }
+            if (targetHandle != null && targetHandle.equalsIgnoreCase(trimToNull(item.channelHandle))) {
+                return candidateId;
+            }
+            if (targetName != null && targetName.equalsIgnoreCase(trimToNull(item.name))) {
+                return candidateId;
+            }
+        }
+        return null;
     }
 
     private static List<ChannelItem> loadCachedChannels(String expectedOwnerKey) {
@@ -1300,6 +1448,9 @@ public final class StreamlinedChannelSwitcher {
         }
         try {
             JSONObject root = new JSONObject(raw);
+            if (root.optInt("version", 1) < CACHE_SCHEMA_VERSION) {
+                return null;
+            }
             String owner = root.optString("ownerKey", "");
             if (!expectedOwnerKey.equals(owner)) {
                 return null;
@@ -1309,12 +1460,13 @@ public final class StreamlinedChannelSwitcher {
                 return null;
             }
             List<ChannelItem> items = new ArrayList<>(arr.length());
+            Set<String> seenIds = new HashSet<>();
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) {
                     continue;
                 }
-                items.add(new ChannelItem(
+                ChannelItem item = new ChannelItem(
                         optNullableString(o, "name"),
                         optNullableString(o, "channelHandle"),
                         optNullableString(o, "byline"),
@@ -1323,7 +1475,13 @@ public final class StreamlinedChannelSwitcher {
                         optNullableString(o, "pageId"),
                         optNullableString(o, "signinUrl"),
                         o.optBoolean("isSelected", false)
-                ));
+                );
+                String id = item.selectionDataSyncId();
+                if (id != null && !seenIds.add(id)) {
+                    // Corrupted cache with duplicate channel IDs -> invalidate and fetch fresh.
+                    return null;
+                }
+                items.add(item);
             }
             return items.size() >= 2 ? items : null;
         } catch (Throwable t) {
@@ -1338,6 +1496,7 @@ public final class StreamlinedChannelSwitcher {
         }
         try {
             JSONObject root = new JSONObject();
+            root.put("version", CACHE_SCHEMA_VERSION);
             root.put("ownerKey", ownerKey);
             JSONArray arr = new JSONArray();
             for (ChannelItem item : items) {
@@ -1362,8 +1521,7 @@ public final class StreamlinedChannelSwitcher {
     private static void updateCachedSelection(
             String ownerKey,
             List<ChannelItem> items,
-            String newTargetDataSyncId,
-            String previousCurrentDataSyncId
+            String newTargetDataSyncId
     ) {
         if (items == null || items.size() < 2) {
             return;
@@ -1371,7 +1529,7 @@ public final class StreamlinedChannelSwitcher {
         String sanitizedTarget = ChannelIsolationManager.sanitizeDataSyncId(newTargetDataSyncId);
         List<ChannelItem> updated = new ArrayList<>(items.size());
         for (ChannelItem item : items) {
-            String selId = item.resolveSelectionDataSyncId(previousCurrentDataSyncId);
+            String selId = item.selectionDataSyncId();
             boolean nowSelected = sanitizedTarget != null && sanitizedTarget.equals(selId);
             updated.add(new ChannelItem(
                     item.name,
@@ -1470,7 +1628,7 @@ public final class StreamlinedChannelSwitcher {
         Canvas canvas = new Canvas(bmp);
 
         Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        bgPaint.setColor(0xFF394B68);
+        bgPaint.setColor(0xFF3A4978);
         canvas.drawCircle(dim / 2f, dim / 2f, dim / 2f, bgPaint);
 
         String letter = "?";
@@ -1490,27 +1648,12 @@ public final class StreamlinedChannelSwitcher {
 
     private static Drawable createCardBackground(Context context, boolean isActive) {
         GradientDrawable content = new GradientDrawable();
-        content.setCornerRadius(dp(context, 16));
+        content.setCornerRadius(dp(context, 12));
         content.setColor(isActive ? COLOR_CARD_ACTIVE_BG : COLOR_CARD_BG);
-        if (isActive) {
-            content.setStroke(dp(context, 1), COLOR_CARD_ACTIVE_STROKE);
-        }
         GradientDrawable mask = new GradientDrawable();
-        mask.setCornerRadius(dp(context, 16));
+        mask.setCornerRadius(dp(context, 12));
         mask.setColor(Color.WHITE);
         return new RippleDrawable(ColorStateList.valueOf(COLOR_RIPPLE), content, mask);
-    }
-
-    private static String formatChannelMeta(ChannelItem item) {
-        String handle = trimToNull(item.channelHandle);
-        String byline = trimToNull(item.byline);
-        if (handle != null && byline != null) {
-            if (byline.equalsIgnoreCase(handle)) {
-                return handle;
-            }
-            return handle + " \u00B7 " + byline;
-        }
-        return (handle != null) ? handle : byline;
     }
 
     private static boolean isTransientNetworkError(Throwable error) {
@@ -1687,15 +1830,10 @@ public final class StreamlinedChannelSwitcher {
         }
 
         /**
-         * Mirrors {@code AccountsListResponse.Account.selectionDataSyncId(currentDataSyncId)}.
+         * Returns this channel's own resolved canonical {@code dataSyncId} (never substituting an
+         * unrelated active channel's ID).
          */
-        String resolveSelectionDataSyncId(String currentDataSyncId) {
-            if (isSelected) {
-                String sanitizedCurrent = ChannelIsolationManager.sanitizeDataSyncId(currentDataSyncId);
-                if (sanitizedCurrent != null) {
-                    return sanitizedCurrent;
-                }
-            }
+        String selectionDataSyncId() {
             String sanitizedItem = ChannelIsolationManager.sanitizeDataSyncId(dataSyncId);
             if (sanitizedItem != null) {
                 return sanitizedItem;
@@ -1784,11 +1922,11 @@ public final class StreamlinedChannelSwitcher {
             ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             ringPaint.setStyle(Paint.Style.STROKE);
             ringPaint.setStrokeWidth(strokePx);
-            ringPaint.setColor(selected ? COLOR_ACCENT : COLOR_RADIO_UNSELECTED);
+            ringPaint.setColor(selected ? COLOR_RADIO_ACTIVE : COLOR_RADIO_UNSELECTED);
 
             dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             dotPaint.setStyle(Paint.Style.FILL);
-            dotPaint.setColor(COLOR_ACCENT);
+            dotPaint.setColor(COLOR_RADIO_ACTIVE);
         }
 
         @Override

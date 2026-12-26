@@ -234,6 +234,16 @@ val channelIsolationPatch = patch(
                 move-object/from16 p3, v0
             """,
         )
+
+        YouTubeSyncStateFailedFingerprint.methodOrNull?.let { failedMethod ->
+            val opReg = if (AccessFlags.STATIC.isSet(failedMethod.accessFlags)) "p0" else "p1"
+            failedMethod.addInstructions(
+                0,
+                """
+                    invoke-static {$opReg}, $DEBUG_LOG_CLASS->onYouTubeSyncFailed(Ljava/lang/String;)V
+                """,
+            )
+        }
     }
 }
 

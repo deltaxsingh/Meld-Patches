@@ -47,12 +47,14 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
@@ -67,7 +69,7 @@ import java.util.concurrent.Executors;
 public final class StreamlinedChannelSwitcher {
     private static final String TAG = "MeldChannelSwitcher";
     private static final String SWITCH_CHANNEL_SCREEN = "com.metrolist.shared.ui.navigation.Screen$SwitchChannel";
-    private static final int CACHE_SCHEMA_VERSION = 2;
+    private static final int CACHE_SCHEMA_VERSION = 3;
 
     // Dark Material 3 palette matching Meld's original "Choose a YouTube channel" AlertDialog.
     private static final int COLOR_DIALOG_BG = 0xFF1D222B;
@@ -816,8 +818,10 @@ public final class StreamlinedChannelSwitcher {
             }
 
             final String targetDataSyncId = item.selectionDataSyncId();
+            final String targetDelegatedPageId = (item.delegatedPageId != null) ? item.delegatedPageId : "";
             ChannelDebugLog.log("Switcher", "Tapped channel \"" + item.displayName()
                     + "\" target=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(targetDataSyncId, creds.authUser))
+                    + " brand=" + !targetDelegatedPageId.isEmpty()
                     + " hasPageId=" + !isBlank(item.pageId)
                     + " hasSigninUrl=" + !isBlank(item.signinUrl));
 
@@ -831,6 +835,13 @@ public final class StreamlinedChannelSwitcher {
             NETWORK_EXECUTOR.execute(new Runnable() {
                 @Override
                 public void run() {
+                    final String[] previousDelegation = readDelegatedSessionState();
+                    // Pre-install delegatedSessionId & delegatedSessionDataSyncId before
+                    // validateAndSaveCredentials so syncToInnerTube publishes the exact
+                    // X-Goog-PageId immediately and launchDelegatedSessionResolution becomes a
+                    // fast no-op with no background session-replacement race against Activity reload.
+                    writeDelegatedSessionState(targetDelegatedPageId, targetDataSyncId);
+
                     invokeValidateAndSaveCredentials(
                             creds.cookie,
                             creds.visitorData,
@@ -839,6 +850,11 @@ public final class StreamlinedChannelSwitcher {
                             new SuspendBridge.Callback() {
                                 @Override
                                 public void onComplete(final Object value, final Throwable error) {
+                                    if (error == null && Boolean.TRUE.equals(value)) {
+                                        ensureDelegatedSessionLive(targetDelegatedPageId, targetDataSyncId);
+                                    } else if (previousDelegation != null) {
+                                        writeDelegatedSessionState(previousDelegation[0], previousDelegation[1]);
+                                    }
                                     MAIN_HANDLER.post(new Runnable() {
                                         @Override
                                         public void run() {
@@ -1126,6 +1142,140 @@ public final class StreamlinedChannelSwitcher {
         return null;
     }
 
+    /**
+     * Reads the current {@code (delegatedSessionId, delegatedSessionDataSyncId)} pair from
+     * {@code Settings.shared}, returning {@code null} if the host app does not expose them.
+     */
+    private static String[] readDelegatedSessionState() {
+        try {
+            Object settingsShared = ChannelSwitchCoordinator.getSettingsSharedInstance();
+            if (settingsShared == null) {
+                return null;
+            }
+            String delegatedId = safeInvokeString(settingsShared, "getDelegatedSessionId");
+            String delegatedFor = safeInvokeString(settingsShared, "getDelegatedSessionDataSyncId");
+            if (delegatedId == null && delegatedFor == null) {
+                return null;
+            }
+            return new String[]{
+                    delegatedId != null ? delegatedId : "",
+                    delegatedFor != null ? delegatedFor : ""
+            };
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Persists {@code delegatedSessionId} and {@code delegatedSessionDataSyncId} into
+     * {@code Settings.shared}'s underlying {@code AndroidFileSettings} and refreshes the cached
+     * {@code Settings.Preference} delegates (since R8 inlines the Kotlin property setters).
+     */
+    private static boolean writeDelegatedSessionState(String delegatedId, String delegatedDataSyncId) {
+        try {
+            Object settingsShared = ChannelSwitchCoordinator.getSettingsSharedInstance();
+            if (settingsShared == null) {
+                return false;
+            }
+            Field settingsField = settingsShared.getClass().getDeclaredField("settings");
+            settingsField.setAccessible(true);
+            Object fileSettings = settingsField.get(settingsShared);
+            if (fileSettings == null) {
+                return false;
+            }
+            Method putString = fileSettings.getClass().getMethod("putString", String.class, String.class);
+            String safeDelegatedId = (delegatedId != null) ? delegatedId : "";
+            String safeDataSyncId = (delegatedDataSyncId != null) ? delegatedDataSyncId : "";
+            // Invalidate old association first (mirrors AuthManager.kt commitBatch), then store both keys.
+            putString.invoke(fileSettings, "delegatedSessionDataSyncId", "");
+            putString.invoke(fileSettings, "delegatedSessionId", safeDelegatedId);
+            putString.invoke(fileSettings, "delegatedSessionDataSyncId", safeDataSyncId);
+
+            // Refresh the cached Settings.Preference delegates for these two keys.
+            Field refreshersField = settingsShared.getClass().getDeclaredField("preferenceRefreshers");
+            refreshersField.setAccessible(true);
+            Object refreshersObj = refreshersField.get(settingsShared);
+            if (refreshersObj instanceof Map) {
+                Map<?, ?> refreshers = (Map<?, ?>) refreshersObj;
+                invokePreferenceRefresher(refreshers.get("delegatedSessionId"));
+                invokePreferenceRefresher(refreshers.get("delegatedSessionDataSyncId"));
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to write delegated session settings", t);
+            ChannelDebugLog.log("Delegation", "Failed writing delegated session settings", t);
+            return false;
+        }
+    }
+
+    private static void invokePreferenceRefresher(Object refresher) {
+        if (refresher == null) {
+            return;
+        }
+        try {
+            Method invoke = refresher.getClass().getMethod("invoke");
+            invoke.setAccessible(true);
+            invoke.invoke(refresher);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Verifies that {@code Settings.shared}'s delegated session matches the switched channel right
+     * after {@code validateAndSaveCredentials} succeeds; if anything drifted, re-applies both keys
+     * and calls {@code AuthManager.restorePersistedSession()} synchronously.
+     */
+    private static void ensureDelegatedSessionLive(String expectedDelegatedId, String expectedDataSyncId) {
+        try {
+            String safeExpectedId = (expectedDelegatedId != null) ? expectedDelegatedId : "";
+            String safeExpectedDataSync = (expectedDataSyncId != null) ? expectedDataSyncId : "";
+            String[] current = readDelegatedSessionState();
+            boolean needsSync = (current == null)
+                    || !safeExpectedId.equals(current[0])
+                    || !safeExpectedDataSync.equals(current[1]);
+            if (needsSync && writeDelegatedSessionState(safeExpectedId, safeExpectedDataSync)) {
+                invokeRestorePersistedSession();
+            }
+            ChannelDebugLog.log("Delegation", "Synced brand=" + !safeExpectedId.isEmpty()
+                    + " reapplied=" + needsSync
+                    + " target=" + ChannelDebugLog.maskChannel(safeExpectedDataSync));
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed verifying live delegated session", t);
+            ChannelDebugLog.log("Delegation", "Failed verifying live delegated session", t);
+        }
+    }
+
+    private static void invokeRestorePersistedSession() {
+        try {
+            Class<?> authClass = Class.forName("com.metrolist.shared.auth.AuthManager");
+            Method restoreMethod = authClass.getDeclaredMethod("restorePersistedSession");
+            restoreMethod.setAccessible(true);
+            Object receiver = Modifier.isStatic(restoreMethod.getModifiers())
+                    ? null
+                    : createAuthManagerInstance(authClass);
+            restoreMethod.invoke(receiver);
+        } catch (Throwable t) {
+            Log.w(TAG, "Unable to invoke AuthManager.restorePersistedSession()", t);
+            ChannelDebugLog.log("Delegation", "Unable to invoke restorePersistedSession", t);
+        }
+    }
+
+    /**
+     * Mirrors Meld's {@code AccountSelection.kt:delegatedSessionIdFor}: extracts {@code <pageId>}
+     * from {@code "<pageId>||<userId>"} (empty for personal {@code "<userId>||"} or {@code "||<userId>"}),
+     * falling back to {@code pageId} when {@code rawDataSyncId} contains no {@code "||"}.
+     */
+    private static String computeDelegatedPageId(String rawDataSyncId, String pageId) {
+        String token = (rawDataSyncId != null) ? rawDataSyncId.trim() : "";
+        int sep = token.indexOf("||");
+        if (sep >= 0) {
+            String before = token.substring(0, sep).trim();
+            String after = token.substring(sep + 2).trim();
+            return (!before.isEmpty() && !after.isEmpty()) ? before : "";
+        }
+        return (pageId != null) ? pageId.trim() : "";
+    }
+
     // -------------------------------------------------------------------------
     // Credentials, paired Spotify metadata, and channel identity resolution
     // -------------------------------------------------------------------------
@@ -1324,6 +1474,7 @@ public final class StreamlinedChannelSwitcher {
             if (explicitId == null) {
                 explicitId = trimToNull(pageId);
             }
+            String delegatedPageId = computeDelegatedPageId(rawDataSyncId, pageId);
             int idx = rawItems.size();
             rawItems.add(new ChannelItem(
                     name,
@@ -1332,6 +1483,7 @@ public final class StreamlinedChannelSwitcher {
                     thumbnailUrl,
                     explicitId,
                     pageId,
+                    delegatedPageId,
                     signinUrl,
                     isSelected
             ));
@@ -1384,6 +1536,7 @@ public final class StreamlinedChannelSwitcher {
                 ChannelDebugLog.log("Accounts", "[" + i + "] \"" + raw.displayName()
                         + "\" resolved=" + ChannelDebugLog.maskChannel(ChannelIsolationManager.normalizeChannelId(resolved, creds.authUser))
                         + " src=" + source
+                        + " brand=" + !isBlank(raw.delegatedPageId)
                         + " apiSel=" + raw.isSelected
                         + " active=" + isCurrentActive);
             }
@@ -1395,6 +1548,7 @@ public final class StreamlinedChannelSwitcher {
                     raw.thumbnailUrl,
                     resolved,
                     raw.pageId,
+                    raw.delegatedPageId,
                     raw.signinUrl,
                     isCurrentActive
             ));
@@ -1473,6 +1627,7 @@ public final class StreamlinedChannelSwitcher {
                         optNullableString(o, "thumbnailUrl"),
                         optNullableString(o, "dataSyncId"),
                         optNullableString(o, "pageId"),
+                        o.optString("delegatedPageId", ""),
                         optNullableString(o, "signinUrl"),
                         o.optBoolean("isSelected", false)
                 );
@@ -1507,6 +1662,7 @@ public final class StreamlinedChannelSwitcher {
                 putIfNotNull(o, "thumbnailUrl", item.thumbnailUrl);
                 putIfNotNull(o, "dataSyncId", item.dataSyncId);
                 putIfNotNull(o, "pageId", item.pageId);
+                o.put("delegatedPageId", item.delegatedPageId != null ? item.delegatedPageId : "");
                 putIfNotNull(o, "signinUrl", item.signinUrl);
                 o.put("isSelected", item.isSelected);
                 arr.put(o);
@@ -1538,6 +1694,7 @@ public final class StreamlinedChannelSwitcher {
                     item.thumbnailUrl,
                     item.dataSyncId,
                     item.pageId,
+                    item.delegatedPageId,
                     item.signinUrl,
                     nowSelected
             ));
@@ -1797,6 +1954,7 @@ public final class StreamlinedChannelSwitcher {
         final String thumbnailUrl;
         final String dataSyncId;
         final String pageId;
+        final String delegatedPageId;
         final String signinUrl;
         final boolean isSelected;
 
@@ -1807,6 +1965,7 @@ public final class StreamlinedChannelSwitcher {
                 String thumbnailUrl,
                 String dataSyncId,
                 String pageId,
+                String delegatedPageId,
                 String signinUrl,
                 boolean isSelected
         ) {
@@ -1816,6 +1975,7 @@ public final class StreamlinedChannelSwitcher {
             this.thumbnailUrl = thumbnailUrl;
             this.dataSyncId = dataSyncId;
             this.pageId = pageId;
+            this.delegatedPageId = (delegatedPageId != null) ? delegatedPageId : "";
             this.signinUrl = signinUrl;
             this.isSelected = isSelected;
         }

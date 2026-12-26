@@ -323,3 +323,15 @@ internal object AccountMenuFingerprint : Fingerprint(
     ),
 )
 
+/**
+ * Optional diagnostic hook matching {@code YouTubeSyncState.failed(operation, retry)} to record
+ * which YouTube Music sync operation failed in {@code ChannelDebugLog}.
+ */
+internal object YouTubeSyncStateFailedFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/auth/YouTubeSyncState;",
+    name = "failed",
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;", "Lkotlin/jvm/functions/Function1;"),
+)
+
+

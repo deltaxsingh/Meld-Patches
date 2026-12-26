@@ -170,8 +170,10 @@ public final class ChannelSwitchCoordinator {
             //    subsequent reads immediately reflect the newly active channel.
             refreshSettingsDelegates(settingsShared);
 
-            // 8. Reset static HeldLikes / SpotifyLikedOrder caches and reload SongLikeState.
+            // 8. Reset static HeldLikes / SpotifyLikedOrder caches, clear stale YouTubeSyncState
+            //    failures, and reload SongLikeState bound to the newly active channel.
             resetSpotifyStaticCaches();
+            clearYouTubeSyncFailures();
             reloadSongLikeState();
 
             // 9. Clear Spotify-only WebView cookies so connecting a Spotify account on another
@@ -772,6 +774,21 @@ public final class ChannelSwitchCoordinator {
         }
     }
 
+    private static void clearYouTubeSyncFailures() {
+        try {
+            Class<?> syncClass = Class.forName("com.metrolist.shared.auth.YouTubeSyncState");
+            Field pendingField = syncClass.getDeclaredField("pending");
+            pendingField.setAccessible(true);
+            Object flow = pendingField.get(null);
+            if (flow != null) {
+                Method setValue = flow.getClass().getMethod("setValue", Object.class);
+                setValue.invoke(flow, Collections.emptyMap());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not clear YouTubeSyncState failures", t);
+        }
+    }
+
     private static void reloadSongLikeState() {
         try {
             Class<?> likeStateClass = Class.forName("com.metrolist.shared.state.SongLikeState");
@@ -830,6 +847,15 @@ public final class ChannelSwitchCoordinator {
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "Could not reload likedSongs", t);
+            }
+
+            // Re-bind SongLikeState's orderAccount to the newly committed channel's scoped preference
+            // before starting a remote likes refresh.
+            try {
+                Method activate = likeStateClass.getDeclaredMethod("activateCurrentAccount");
+                activate.setAccessible(true);
+                activate.invoke(null);
+            } catch (Throwable ignored) {
             }
 
             try {

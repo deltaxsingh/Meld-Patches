@@ -156,6 +156,59 @@ public final class ChannelDebugLog {
         }
     }
 
+    /**
+     * Hooked into {@code YouTubeSyncState.failed(operation, retry)} to record which sync operation
+     * triggered the "Could not sync with YouTube Music" snackbar along with live delegation state.
+     */
+    public static void onYouTubeSyncFailed(String operation) {
+        try {
+            Object settingsShared = ChannelSwitchCoordinator.getSettingsSharedInstance();
+            String dataSync = null;
+            String delegatedId = null;
+            String delegatedFor = null;
+            if (settingsShared != null) {
+                dataSync = safeInvokeString(settingsShared, "getDataSyncId");
+                delegatedId = safeInvokeString(settingsShared, "getDelegatedSessionId");
+                delegatedFor = safeInvokeString(settingsShared, "getDelegatedSessionDataSyncId");
+            }
+            boolean delegatedMatch = dataSync != null && !dataSync.trim().isEmpty() && dataSync.equals(delegatedFor);
+            log("YouTubeSync", "failed op=" + operation
+                    + " active=" + maskChannel(ChannelIsolationManager.getActiveChannelId())
+                    + " dataSync=" + maskChannel(dataSync)
+                    + " hasDelegated=" + (delegatedId != null && !delegatedId.trim().isEmpty())
+                    + " delegatedMatch=" + delegatedMatch);
+        } catch (Throwable t) {
+            log("YouTubeSync", "failed op=" + operation, t);
+        }
+    }
+
+    private static String readActiveSyncFailures() {
+        try {
+            Class<?> cls = Class.forName("com.metrolist.shared.auth.YouTubeSyncState");
+            java.lang.reflect.Field f = cls.getDeclaredField("pending");
+            f.setAccessible(true);
+            Object flow = f.get(null);
+            if (flow == null) {
+                return "[]";
+            }
+            Object val = flow.getClass().getMethod("getValue").invoke(flow);
+            if (val instanceof java.util.Map) {
+                return ((java.util.Map<?, ?>) val).keySet().toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "[]";
+    }
+
+    private static String safeInvokeString(Object target, String methodName) {
+        try {
+            Object v = target.getClass().getMethod(methodName).invoke(target);
+            return (v instanceof String) ? (String) v : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     static String buildFullReport(String headerNote) {
         StringBuilder sb = new StringBuilder();
         sb.append("=== Meld Channel Isolation Debug Report ===\n");
@@ -171,6 +224,7 @@ public final class ChannelDebugLog {
                 .append(" pending=").append(ChannelIsolationManager.hasPendingChannelSwitch()).append('\n');
         sb.append("songDb=").append(ChannelIsolationManager.getActiveDatabaseName())
                 .append(" meldDb=").append(ChannelIsolationManager.getActiveMeldDatabaseName()).append('\n');
+        sb.append("syncFailures=").append(readActiveSyncFailures()).append('\n');
         Activity act = ChannelIsolationManager.getCurrentActivity();
         sb.append("activity=").append(act != null ? act.getClass().getName() : "null").append('\n');
         if (headerNote != null && !headerNote.trim().isEmpty()) {

@@ -1,3 +1,9 @@
+## [1.0.0-dev.5](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.4...v1.0.0-dev.5) (2026-12-26)
+
+### 🐛 Bug Fixes
+
+* restore AuthManager constructor for streamlined switcher and add debug mode ([ea52d2e](https://github.com/deltaxsingh/Meld-Patches/commit/ea52d2e7291ba022b114681a336723881ec37721))
+
 ## [1.0.0-dev.4](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.3...v1.0.0-dev.4) (2026-12-26)
 
 ### ✨ New Features

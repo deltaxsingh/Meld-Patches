@@ -17,11 +17,12 @@ private const val MANAGER_CLASS = "Lcom/meld/extension/channelisolation/ChannelI
 private const val SETTINGS_ROUTER_CLASS = "Lcom/meld/extension/channelisolation/ChannelSettingsRouter;"
 private const val DOWNLOAD_SYNC_CLASS = "Lcom/meld/extension/channelisolation/DownloadMetadataSync;"
 private const val SWITCH_COORDINATOR_CLASS = "Lcom/meld/extension/channelisolation/ChannelSwitchCoordinator;"
+private const val STREAMLINED_SWITCHER_CLASS = "Lcom/meld/extension/channelisolation/StreamlinedChannelSwitcher;"
 
 @Suppress("unused")
 val channelIsolationPatch = patch(
     name = "Channel Isolation",
-    description = "Per-channel local data isolation for listening history, search, playlists, queue, and paired Spotify accounts.",
+    description = "Per-channel local data isolation (listening history, search, playlists, queue, paired Spotify accounts) with a streamlined native channel switcher.",
     default = true,
 ) {
     compatibleWith(
@@ -154,6 +155,32 @@ val channelIsolationPatch = patch(
             0,
             """
                 invoke-static {}, $DOWNLOAD_SYNC_CLASS->onAudioCacheCleared()V
+            """,
+        )
+
+        // 7. Intercept Navigator.navigate(Screen.SwitchChannel) to show the streamlined native
+        //    channel switcher dialog directly over the app (skipping the music.youtube.com WebView),
+        //    and hook AccountMenu so backing out from the switcher cleanly reopens the Account Menu.
+        NavigatorNavigateFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static {p0, p1}, $STREAMLINED_SWITCHER_CLASS->shouldInterceptNavigation(Ljava/lang/Object;Ljava/lang/Object;)Z
+                move-result v0
+                if-eqz v0, :proceed
+                return-void
+                :proceed
+                nop
+            """,
+        )
+
+        AccountMenuFingerprint.methodOrNull?.addInstructions(
+            0,
+            """
+                invoke-static/range {p0 .. p0}, $STREAMLINED_SWITCHER_CLASS->onAccountMenuComposed(Ljava/lang/Object;)V
+                invoke-static/range {p3 .. p3}, $STREAMLINED_SWITCHER_CLASS->wrapAccountMenuSwitchChannel(Ljava/lang/Object;)Ljava/lang/Object;
+                move-result-object v0
+                check-cast v0, Lkotlin/jvm/functions/Function0;
+                move-object/from16 p3, v0
             """,
         )
     }

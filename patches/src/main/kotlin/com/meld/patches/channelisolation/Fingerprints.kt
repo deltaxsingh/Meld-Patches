@@ -289,3 +289,37 @@ internal object AudioCacheManagerClearCacheFingerprint : Fingerprint(
     name = "clearCache",
     parameters = listOf("L"),
 )
+
+/**
+ * Matches {@code Navigator.navigate(Screen)} to intercept {@code Screen.SwitchChannel} and present
+ * the streamlined native channel switcher directly over the app without opening the WebView.
+ */
+internal object NavigatorNavigateFingerprint : Fingerprint(
+    definingClass = "Lcom/metrolist/shared/ui/navigation/Navigator;",
+    name = "navigate",
+    returnType = "V",
+    parameters = listOf("Lcom/metrolist/shared/ui/navigation/Screen;"),
+)
+
+/**
+ * Matches the Android {@code AccountMenu} composable (which R8 merges into varying {@code *Kt}
+ * classes) to capture {@code showAccountMenu} and tag switch requests originating from the Account
+ * Menu so backing out cleanly reopens it.
+ */
+internal object AccountMenuFingerprint : Fingerprint(
+    name = "AccountMenu",
+    returnType = "V",
+    parameters = listOf(
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "Lkotlin/jvm/functions/Function0;",
+        "L",
+        "I",
+    ),
+)
+

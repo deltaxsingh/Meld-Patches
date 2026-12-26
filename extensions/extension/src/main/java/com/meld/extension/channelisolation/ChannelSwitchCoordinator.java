@@ -699,7 +699,7 @@ public final class ChannelSwitchCoordinator {
         }
     }
 
-    private static Object getSettingsSharedInstance() {
+    static Object getSettingsSharedInstance() {
         try {
             Class<?> settingsClass = Class.forName("com.metrolist.shared.settings.Settings");
             // Check Lazy delegate "defaultShared$delegate" (present in R8 release APK).
@@ -834,7 +834,7 @@ public final class ChannelSwitchCoordinator {
         }
     }
 
-    private static void scheduleLiveActivityReload(Context context) {
+    static void scheduleLiveActivityReload(Context context) {
         final Activity activity = unwrapActivity(context);
         if (activity == null) {
             Log.w(TAG, "No Activity available to recreate after channel switch");

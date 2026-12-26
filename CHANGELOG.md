@@ -1,3 +1,9 @@
+## [1.0.0-dev.4](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.3...v1.0.0-dev.4) (2026-12-26)
+
+### ✨ New Features
+
+* add streamlined native channel switcher dialog with paired Spotify info ([68fe379](https://github.com/deltaxsingh/Meld-Patches/commit/68fe37957f6bdc2f5563059ab4f780c7ab3d4ab1))
+
 ## [1.0.0-dev.3](https://github.com/deltaxsingh/Meld-Patches/compare/v1.0.0-dev.2...v1.0.0-dev.3) (2026-12-24)
 
 ### ✨ New Features

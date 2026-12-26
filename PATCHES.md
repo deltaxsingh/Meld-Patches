@@ -1,6 +1,6 @@
 # Patches
 
-> Generated from `patches-list.json` — **v1.0.0-dev.3** (`dev`) · **2 patches** across **2 apps** · back to [README](README.md)
+> Generated from `patches-list.json` — **v1.0.0-dev.4** (`dev`) · **2 patches** across **2 apps** · back to [README](README.md)
 
 ---
 
@@ -10,7 +10,7 @@
 
 | Patch | Details |
 |---|---|
-| **Channel Isolation** | Per-channel local data isolation for listening history, search, playlists, queue, and paired Spotify accounts. |
+| **Channel Isolation** | Per-channel local data isolation (listening history, search, playlists, queue, paired Spotify accounts) with a streamlined native channel switcher. |
 
 ---
 
@@ -20,6 +20,6 @@
 
 | Patch | Details |
 |---|---|
-| **Channel Isolation** | Per-channel local data isolation for listening history, search, playlists, queue, and paired Spotify accounts. |
+| **Channel Isolation** | Per-channel local data isolation (listening history, search, playlists, queue, paired Spotify accounts) with a streamlined native channel switcher. |
 
 ---
